@@ -12,17 +12,26 @@ void error(const char *, ...) {
 }
 uint32_t seconds = 0;
 constexpr int timeNotSet = 0;
+int clockState = 1;
 int timeStatus() {
-    return 1;
+    return clockState;
 }
 uint32_t now() {
     return seconds;
 }
 struct Config {
-    bool enabled = true, passive = false;
+    bool enabled = true, passive = false, known = true;
     byte boiler = 0x80;
     uint16_t pacPoll = 150;
     byte boilerId() const { return boiler; }
+    bool boilerIdKnown() const { return known; }
+    bool boilerId(byte id) {
+        if (!BoilerIdentity::valid(id)) return false;
+        const bool changed = !known || boiler != id;
+        boiler = id;
+        known = true;
+        return changed;
+    }
     uint16_t pacPollInterval() const { return pacPoll; }
     uint16_t boilerMemoryOffset() const { return BoilerIdentity::memoryOffset(boiler); }
     unsigned saves = 0;
@@ -52,6 +61,16 @@ struct FrisquetDevice {
     byte getIdAssociation() { return association; }
     bool estAssocie() { return association != 255; }
     byte incrementIdMessage() { return ++message; }
+    void confirmerChaudiere(byte id) {
+        if (_cfg.boilerId(id)) _cfg.save();
+    }
+    unsigned datesRecues = 0;
+    bool setDateRecue(const byte* bcd) {
+        if (!BoilerIdentity::validDate(bcd)) return false;
+        ++datesRecues;
+        clockState = 1;
+        return true;
+    }
 };
 struct Zone {
     enum class SOURCE { CONNECT, SATELLITE };
