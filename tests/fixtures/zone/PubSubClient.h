@@ -9,6 +9,7 @@ extern std::map<String, String> publications;
 extern std::map<String, unsigned> nombrePublications;
 extern bool courtierDisponible;
 extern String sujetRefuse;
+extern uint32_t delaiPublicationMqttMs;
 using ReceptionMqtt = std::function<void(char*, byte*, unsigned)>;
 extern ReceptionMqtt receptionMqtt;
 class PubSubClient {
@@ -26,6 +27,10 @@ public:
     bool subscribe(const char*) { return true; }
     bool publish(const char* sujet, const byte* texte, size_t taille, bool) {
         if (!courtierDisponible || sujetRefuse == sujet) return false;
+        if (delaiPublicationMqttMs) {
+            delay(delaiPublicationMqttMs);
+            delaiPublicationMqttMs = 0;
+        }
         publications[sujet] = std::string(reinterpret_cast<const char*>(texte), taille);
         ++nombrePublications[sujet];
         return true;

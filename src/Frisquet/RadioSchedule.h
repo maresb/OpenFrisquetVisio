@@ -12,6 +12,47 @@ public:
     // Une lecture coopérative peut attendre 5 × (30 + 5 × 408) ms.
     static constexpr uint32_t readLeadTime = 12;
 
+    static bool recordClockSync(uint32_t epochSeconds, uint32_t atMillis,
+                                int32_t& driftMsOut, uint32_t& elapsedMsOut) {
+        auto& s = clockSync();
+        bool hadPrevious = false;
+        if (s.valid) {
+            const uint32_t elapsed = atMillis - s.atMs;
+            const int64_t diff = static_cast<int64_t>(s.epoch) * 1000LL + static_cast<int64_t>(elapsed)
+                - static_cast<int64_t>(epochSeconds) * 1000LL;
+            if (diff > -3600000LL && diff < 3600000LL) {
+                hadPrevious = true;
+                driftMsOut = static_cast<int32_t>(diff);
+                elapsedMsOut = elapsed;
+            }
+        }
+        s.valid = true;
+        s.epoch = epochSeconds;
+        s.atMs = atMillis;
+        return hadPrevious;
+    }
+
+    static void resetClockSync() { clockSync() = ClockSync{}; }
+
+    static uint64_t boilerTimeMs(uint32_t nowMillis = millis()) {
+        if (timeStatus() == timeNotSet) return nowMillis;
+        const uint32_t sec = static_cast<uint32_t>(::now());
+        const auto& s = clockSync();
+        if (s.valid) {
+            const uint64_t estMs = static_cast<uint64_t>(s.epoch) * 1000ULL + uint32_t(nowMillis - s.atMs);
+            const int64_t skew = static_cast<int64_t>(estMs / 1000ULL) - static_cast<int64_t>(sec);
+            if (skew >= -2 && skew <= 2) return estMs;
+        }
+        return static_cast<uint64_t>(sec) * 1000ULL;
+    }
+
+    static uint32_t clockPhaseMsAt(uint32_t atMillis, uint32_t nowMillis) {
+        const int64_t t = static_cast<int64_t>(boilerTimeMs(nowMillis))
+            + static_cast<int32_t>(atMillis - nowMillis);
+        const int64_t mod = t % 600000LL;
+        return static_cast<uint32_t>(mod < 0 ? mod + 600000LL : mod);
+    }
+
     static uint32_t clockSeconds() {
         return timeStatus() == timeNotSet ? millis() / 1000UL : ::now();
     }
@@ -71,6 +112,17 @@ public:
     }
 
 private:
+    struct ClockSync {
+        uint32_t epoch = 0;
+        uint32_t atMs = 0;
+        bool valid = false;
+    };
+
+    static ClockSync& clockSync() {
+        static ClockSync sync;
+        return sync;
+    }
+
     struct SatelliteSlot {
         uint32_t start;
         uint32_t end;

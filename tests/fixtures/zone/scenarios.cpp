@@ -51,6 +51,7 @@ struct Banc {
         tempsMs = 0;
         heureConnue = false;
         heureChaudiere = 0;
+        RadioSchedule::resetClockSync();
         appareil.deviceId = "openFrisio";
         appareil.baseTopic = "frisquet";
         mqtt.registerDevice(appareil);
@@ -1481,6 +1482,64 @@ void verifierAccuseIntermediaire() {
     assert(banc.connect.onReceive(accuse.data(), accuse.size()) && !banc.z1.enAttente());
     avancer(banc, 266000);
     assert(emissions.size() == 6 && banc.z1.getTemperatureConfort() == 21);
+    // Même sans statut préalable (_statutConnu == false), un accusé 0xFE valide coupe la salve
+    // et la confirmation journalise la mesure horodatée à l'arrivée du paquet.
+    {
+        Banc sansStatut;
+        preparerConnect(sansStatut);
+        sansStatut.z1.oublierStatut();
+        assert(!sansStatut.z1.statutConnu());
+        assert(sansStatut.z1.appliquerConsigne(21));
+        avancer(sansStatut, 124000);
+        assert(emissions.size() == 1);
+        const auto& premier = emissions.back();
+        Trame ackSat = {0x80, ID_ZONE_1, 0x34, premier[3], 0xFE, 0x17};
+        ackSat.insert(ackSat.end(), premier.begin() + 14, premier.end());
+        observer(sansStatut, ackSat);
+        avancer(sansStatut, 125000);
+        assert(emissions.size() == 1); // Salve stoppée dès 0xFE.
+        Trame ackFinal = {0x7e, 0x80, 0xac, premier[3], 0x88, 0x17};
+        ackFinal.insert(ackFinal.end(), premier.begin() + 14, premier.end());
+        journal.clear();
+        avancer(sansStatut, 124855);
+        // Un délai MQTT de 150 ms pendant confirmerCommande() ne doit pas gonfler delai_ack_ms (855 ms, pas 1005 ms).
+        delaiPublicationMqttMs = 150;
+        assert(sansStatut.connect.onReceive(ackFinal.data(), ackFinal.size()));
+        delaiPublicationMqttMs = 0;
+        bool mesureTrouvee = false;
+        for (const auto& ligne : journal) {
+            if (ligne.find("Zone 1 mesure confirmation : fenetre=1/5 essai=1") != std::string::npos
+                && ligne.find("delai_ack_ms=855 sat=0x08/0x34") != std::string::npos) {
+                mesureTrouvee = true;
+            }
+        }
+        assert(mesureTrouvee);
+
+        // Si la trace d'émission a été évincée (ex. accusé tardif d'une ancienne fenêtre), ne jamais annoncer delai_ack_ms=0.
+        Banc evince;
+        preparerConnect(evince);
+        assert(evince.z1.appliquerConsigne(22));
+        avancer(evince, 110000);
+        const auto ancien = emissions.back();
+        for (uint32_t f = 0; f < 3; ++f) {
+            const uint32_t base = 110000U + f * 144000U;
+            for (uint32_t t = base; t < base + 20000U; t += 408U) avancer(evince, t);
+            avancer(evince, base + 25000U);
+        }
+        Trame ackAncien = {0x7e, 0x80, 0xac, ancien[3], 0x88, 0x17};
+        ackAncien.insert(ackAncien.end(), ancien.begin() + 14, ancien.end());
+        journal.clear();
+        assert(evince.connect.onReceive(ackAncien.data(), ackAncien.size()));
+        bool inconnuTrouve = false;
+        for (const auto& ligne : journal) {
+            if (ligne.find("Zone 1 mesure confirmation :") != std::string::npos
+                && ligne.find("essai=inconnu") != std::string::npos
+                && ligne.find("delai_ack_ms=inconnu") != std::string::npos) {
+                inconnuTrouve = true;
+            }
+        }
+        assert(inconnuTrouve);
+    }
 }
 
 void verifierSynchronisation() {
