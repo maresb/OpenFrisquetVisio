@@ -7,19 +7,26 @@
 class RadioSchedule {
 public:
     static constexpr uint8_t physicalWakeCount = 4;
-    static constexpr uint32_t physicalWakeCenter(uint8_t index) { return 134 + 144 * index; }
-    static constexpr uint32_t physicalWakeMargin = 10;
+    // Ouvertures nominales mesurées sur l'horloge chaudière : 02:12,5 puis toutes les 144 s.
+    static constexpr uint32_t physicalWakeOpeningMs(uint8_t index) { return 132500UL + 144000UL * index; }
+    static constexpr uint32_t z1NominalStatusPhaseMs = 11650UL;
+    static constexpr int32_t maxFineWakeShiftMs = 2000;
+    static constexpr uint32_t z1FineValidityMs = 25UL * 60UL * 1000UL;
+    static constexpr uint32_t clockFineValidityMs = 40UL * 60UL * 1000UL;
     // Une lecture coopérative peut attendre 5 × (30 + 5 × 408) ms.
     static constexpr uint32_t readLeadTime = 12;
     static constexpr uint32_t clockRefreshPeriodMs = 35UL * 60UL * 1000UL;
 
     static bool recordClockSync(uint32_t epochSeconds, uint32_t atMillis,
                                 int32_t& driftMsOut, uint32_t& elapsedMsOut) {
+        expireReferences(atMillis);
         auto& s = clockSync();
         bool hadPrevious = false;
-        if (s.valid) {
+        int64_t diff = 0;
+        const bool hadSync = s.valid;
+        if (hadSync) {
             const uint32_t elapsed = atMillis - s.atMs;
-            const int64_t diff = static_cast<int64_t>(s.epoch) * 1000LL + static_cast<int64_t>(elapsed)
+            diff = static_cast<int64_t>(s.epoch) * 1000LL + static_cast<int64_t>(elapsed)
                 - static_cast<int64_t>(epochSeconds) * 1000LL;
             if (diff > -3600000LL && diff < 3600000LL) {
                 hadPrevious = true;
@@ -27,18 +34,59 @@ public:
                 elapsedMsOut = elapsed;
             }
         }
-        s.valid = true;
-        s.epoch = epochSeconds;
-        s.atMs = atMillis;
+        s = {epochSeconds, atMillis, true, true, false};
+        // Conserver l'instant du statut Z1 lors d'une resynchronisation normale (arrondi
+        // BCD ±1 s) ; ne l'effacer qu'en cas de saut d'horloge significatif (>= 5 s).
+        if (hadSync && (diff <= -5000LL || diff >= 5000LL)) clearZ1PeriodicStatus();
         return hadPrevious;
     }
 
-    static void resetClockSync() { clockSync() = ClockSync{}; }
+    static void resetClockSync() {
+        clockSync() = ClockSync{};
+        clearZ1PeriodicStatus();
+    }
+
+    static bool validPeriodicStatusPhase(uint8_t zone, uint32_t phaseMs) {
+        switch (zone) {
+            case 1: return phaseMs >= 8000UL && phaseMs <= 17000UL;
+            case 2: return phaseMs >= 24000UL && phaseMs <= 62000UL;
+            case 3: return phaseMs >= 48000UL && phaseMs <= 100000UL;
+            default: return false;
+        }
+    }
+
+    static void recordZ1PeriodicStatus(uint32_t receptionMillis) {
+        z1Sync() = {static_cast<uint32_t>(::now()), receptionMillis, true};
+    }
+
+    static void clearZ1PeriodicStatus() { z1Sync() = Z1Sync{}; }
+
+    static bool hasFineWakeReference(uint32_t nowMillis) {
+        if (timeStatus() == timeNotSet) return false;
+        expireReferences(nowMillis);
+        return z1Sync().valid || !clockSync().valid || clockSync().fine;
+    }
+
+    static uint64_t wakeOpeningBoilerMs(uint32_t idReveil, uint32_t nowMillis) {
+        expireReferences(nowMillis);
+        int32_t shift = 0;
+        if (z1Sync().valid) {
+            // Exprimer le statut Z1 dans le repère courant de boilerTimeMs() pour
+            // annuler le pas d'arrondi BCD de la réponse A029 reçue ~60 ms après.
+            const int32_t delta = static_cast<int32_t>(clockPhaseMsAt(z1Sync().atMs, nowMillis))
+                - static_cast<int32_t>(z1NominalStatusPhaseMs);
+            shift = delta < -maxFineWakeShiftMs ? -maxFineWakeShiftMs
+                : (delta > maxFineWakeShiftMs ? maxFineWakeShiftMs : delta);
+        }
+        const uint64_t base = static_cast<uint64_t>(idReveil / physicalWakeCount) * 600000ULL
+            + physicalWakeOpeningMs(static_cast<uint8_t>(idReveil % physicalWakeCount));
+        return static_cast<uint64_t>(static_cast<int64_t>(base) + shift);
+    }
 
     static bool clockNeedsSync(uint32_t nowMillis) {
         if (timeStatus() == timeNotSet) return true;
-        const auto& s = clockSync();
-        return s.valid && uint32_t(nowMillis - s.atMs) >= clockRefreshPeriodMs;
+        expireReferences(nowMillis);
+        return clockSync().valid && clockSync().stale;
     }
 
     static uint64_t boilerTimeMs(uint32_t nowMillis = millis()) {
@@ -65,10 +113,10 @@ public:
     }
 
     static bool physicalWakeReserved(uint32_t seconds) {
-        const uint32_t phase = seconds % 600;
+        const uint32_t phaseMs = (seconds % 600UL) * 1000UL;
         for (uint8_t index = 0; index < physicalWakeCount; ++index) {
-            const uint32_t center = physicalWakeCenter(index);
-            if (phase >= center - physicalWakeMargin - readLeadTime && phase < center + physicalWakeMargin)
+            const uint32_t openingMs = physicalWakeOpeningMs(index);
+            if (phaseMs >= openingMs - 3500UL - readLeadTime * 1000UL && phaseMs < openingMs + 5500UL)
                 return true;
         }
         return false;
@@ -120,13 +168,39 @@ public:
 
 private:
     struct ClockSync {
-        uint32_t epoch = 0;
-        uint32_t atMs = 0;
-        bool valid = false;
+        uint32_t epoch, atMs;
+        bool valid, fine, stale;
     };
 
+    struct Z1Sync {
+        uint32_t epoch, atMs;
+        bool valid;
+    };
+
+    static bool wallExpired(uint32_t refEpoch, uint32_t limitMs) {
+        return timeStatus() != timeNotSet
+            && uint32_t(static_cast<uint32_t>(::now()) - refEpoch + 5UL) > limitMs / 1000UL + 10UL;
+    }
+
+    static void expireReferences(uint32_t nowMillis) {
+        auto& z = z1Sync();
+        if (z.valid && (timeStatus() == timeNotSet || uint32_t(nowMillis - z.atMs) > z1FineValidityMs
+            || wallExpired(z.epoch, z1FineValidityMs))) z.valid = false;
+        auto& s = clockSync();
+        if (!s.valid) return;
+        if (uint32_t(nowMillis - s.atMs) >= clockRefreshPeriodMs || wallExpired(s.epoch, clockRefreshPeriodMs))
+            s.stale = true;
+        if (s.fine && (uint32_t(nowMillis - s.atMs) > clockFineValidityMs || wallExpired(s.epoch, clockFineValidityMs)))
+            s.fine = false;
+    }
+
     static ClockSync& clockSync() {
-        static ClockSync sync;
+        static ClockSync sync = {};
+        return sync;
+    }
+
+    static Z1Sync& z1Sync() {
+        static Z1Sync sync = {};
         return sync;
     }
 

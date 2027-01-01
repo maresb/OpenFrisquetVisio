@@ -30,11 +30,13 @@ uint32_t delaiPublicationMqttMs = 0;
 std::map<String, Preferences::Espace> Preferences::memoire;
 unsigned Preferences::ecritures = 0;
 std::vector<std::vector<byte>> emissions;
+std::vector<uint32_t> emissionsMs;
 std::vector<byte> reception;
 std::vector<String> journal;
 Radio::Radio() = default;
 int16_t Radio::transmit(byte* trame, size_t taille) {
     emissions.emplace_back(trame, trame + taille);
+    emissionsMs.push_back(tempsMs);
     return RADIOLIB_ERR_NONE;
 }
 bool Radio::hasReceivedPacket() { return !reception.empty(); }
@@ -51,8 +53,22 @@ int16_t Radio::PacketRadio::readData(byte* data, size_t taille) {
     reception.clear();
     return RADIOLIB_ERR_NONE;
 }
-int16_t Radio::receive(byte* data, size_t taille) { return _radio.receive(data, taille); }
-int16_t Radio::readData(byte* data, size_t taille) { return _radio.readData(data, taille); }
+int16_t Radio::receive(byte* data, size_t taille) {
+    const int16_t res = _radio.receive(data, taille);
+    if (res == RADIOLIB_ERR_NONE) {
+        _hasValidReception = true;
+        _lastValidReceptionMs = _lastActivityMs = millis();
+    }
+    return res;
+}
+int16_t Radio::readData(byte* data, size_t taille) {
+    const int16_t res = _radio.readData(data, taille);
+    if (res == RADIOLIB_ERR_NONE) {
+        _hasValidReception = true;
+        _lastValidReceptionMs = _lastActivityMs = millis();
+    }
+    return res;
+}
 
 void debug(const char*, ...) {}
 void error(const char*, ...) {}

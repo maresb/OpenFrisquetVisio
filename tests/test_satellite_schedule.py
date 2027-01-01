@@ -134,6 +134,27 @@ struct Satellite {
 ''' + satellite_fields + '\n};\n' + '\n'.join(extract('src/Frisquet/Satellite.cpp', signature) for signature in (
     'bool Satellite::initialiserEchange(', 'void Satellite::loop(')) + r'''
 int main(){
+    // Après un tour complet de millis() sans appel à RadioSchedule, TimeLib a
+    // continué à avancer. Ni nouvelle synchronisation ni changement de réseau.
+    {
+        RadioSchedule::resetClockSync();
+        synced = true; tick = 0; wallOffset = 1767225600U;
+        int32_t drift; uint32_t elapsed;
+        RadioSchedule::recordClockSync(now(), tick, drift, elapsed);
+        tick = 13650;
+        RadioSchedule::recordZ1PeriodicStatus(tick);
+        const uint32_t id = (now() / 600U) * RadioSchedule::physicalWakeCount;
+        const uint64_t ouverture = uint64_t(wallOffset) * 1000 + RadioSchedule::physicalWakeOpeningMs(0);
+        assert(RadioSchedule::wakeOpeningBoilerMs(id, tick) == ouverture + 2000);
+        tick += 60000;
+        wallOffset += (1ULL << 32) / 1000;
+        assert(RadioSchedule::clockNeedsSync(tick));
+        assert(!RadioSchedule::hasFineWakeReference(tick));
+        assert(RadioSchedule::wakeOpeningBoilerMs(id, tick) == ouverture);
+        RadioSchedule::resetClockSync();
+        tick = wallOffset = 0;
+    }
+
     // Exact boundaries in each ten-minute cycle. Z1 ends when Z2 starts.
     const uint32_t starts[] = {14, 36, 72};
     const uint32_t ends[] = {36, 60, 96};
@@ -166,14 +187,24 @@ int main(){
     assert(!readings.dueAt(181,2000,600,180));
     assert(readings.dueAt(780,601000,600,180));
 
-    for(uint32_t center: {134U, 278U, 422U, 566U}){
+    for(uint8_t wake=0;wake<RadioSchedule::physicalWakeCount;++wake){
+        const uint32_t start=117U+144U*wake,end=138U+144U*wake;
         for(uint32_t cycle: {0U,600U}){
-            assert(!RadioSchedule::physicalWakeReserved(cycle+center-23));
-            assert(RadioSchedule::physicalWakeReserved(cycle+center-22));
-            assert(RadioSchedule::physicalWakeReserved(cycle+center+9));
-            assert(!RadioSchedule::physicalWakeReserved(cycle+center+10));
+            assert(!RadioSchedule::physicalWakeReserved(cycle+start-1));
+            assert(RadioSchedule::physicalWakeReserved(cycle+start));
+            assert(RadioSchedule::physicalWakeReserved(cycle+end-1));
+            assert(!RadioSchedule::physicalWakeReserved(cycle+end));
         }
     }
+    assert(RadioSchedule::validPeriodicStatusPhase(1,8000));
+    assert(RadioSchedule::validPeriodicStatusPhase(1,12000));
+    assert(RadioSchedule::validPeriodicStatusPhase(1,17000));
+    assert(!RadioSchedule::validPeriodicStatusPhase(1,7999));
+    assert(!RadioSchedule::validPeriodicStatusPhase(1,139000));
+    assert(RadioSchedule::validPeriodicStatusPhase(2,35000));
+    assert(!RadioSchedule::validPeriodicStatusPhase(2,140000));
+    assert(RadioSchedule::validPeriodicStatusPhase(3,72000));
+    assert(!RadioSchedule::validPeriodicStatusPhase(3,200000));
 
     // Outdoor probe: a dedicated slot inside the readings' quiet window.
     for(uint32_t sec=0;sec<1200;++sec){
