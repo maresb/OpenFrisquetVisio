@@ -117,11 +117,7 @@ class Zone {
         enum class Objet : uint8_t { Aucun, Consigne, Confort, Reduit, HorsGel, Boost, Mode, Programme };
         enum class Livraison : uint8_t { Repos, Attente, Confirmee, Echec };
         static constexpr uint8_t MAX_FENETRES = 5;
-        void observerStatut(uint32_t receptionMillis, byte association) {
-            _associationSatellite = association;
-            _statutMillis = receptionMillis;
-            _statutConnu = true;
-        }
+        void observerStatut(uint32_t receptionMillis, byte association);
         void observerStatut(byte association) { observerStatut(millis(), association); }
         void apprendreAssociationSatellite(byte association) { _associationSatellite = association; }
         void oublierStatut() { _statutConnu = false; _associationSatellite = 0xFF; }
@@ -131,7 +127,8 @@ class Zone {
             return _associationSatellite == 0xFF || _associationSatellite == association;
         }
         uint8_t tentative() const { return _tentative; }
-        uint32_t ouvertureCommande() const { return _ouverture; }
+        bool fenetrePlanifiee() const { return _fenetrePlanifiee; }
+        uint32_t idReveilCommande() const { return _idReveil; }
         uint64_t ordreCommande() const { return _ordreCommande; }
         void remettreCommandeEnFile();
         void reporterFenetre();
@@ -190,9 +187,12 @@ class Zone {
         bool _statutConnu = false;
         byte _associationSatellite = 0xFF;
         uint32_t _statutMillis = 0;
-        uint32_t _ouverture = 0, _debutPeriode = 0;
+        uint32_t _idReveil = 0, _debutPeriode = 0;
+        uint64_t _horlogePlanifieeMs = 0;
         uint32_t _revisionCommande = 0, _dernierSuivi = 0;
         uint64_t _ordreCommande = 0;
+        bool sautHorlogeDetecte(uint32_t maintenant) const;
+        int64_t ecartReveilCourant(uint32_t maintenant, uint32_t& avantMs, uint32_t& apresMs) const;
         bool planifierFenetre(uint32_t maintenant, bool passerFenetre = false);
         void demarrerCommande();
         uint8_t champModifie(Objet objet);

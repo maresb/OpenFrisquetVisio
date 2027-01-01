@@ -106,10 +106,12 @@ class Connect : public FrisquetDevice {
         bool recevoirConfirmation(const FrisquetRadio::RadioTrameHeader& entete, const byte* donnees, size_t taille, uint32_t receptionMillis);
         enum class EtatEnvoi : uint8_t { Initial, Incomplet, ProgrammeInconnu, ErreurRadio, Emis };
         struct Envoi {
-            static constexpr uint8_t NB_TRACES = 50;
-            struct Trace { uint32_t ms; byte id, fenetre, essai; };
+            // Au plus 20 trames dans la fenêtre la plus large : ce tampon unique suffit
+            // à valider un accusé satellite 0xFE de la fenêtre en cours et à dater l'essai.
+            static constexpr uint8_t NB_TRACES = 24;
+            struct Trace { uint32_t ms, reveil; byte id, fenetre, essai; };
             EtatEnvoi etat = EtatEnvoi::Initial;
-            uint32_t revision = 0, generationRadio = 0;
+            uint32_t revision = 0, generationRadio = 0, idReveil = 0;
             byte messages[32] = {};
             byte tentative = 0, essai = 0, idSatelliteAck = 0, associationAck = 0, messageAckSatellite = 0;
             uint16_t indexTrace = 0;
@@ -118,7 +120,8 @@ class Connect : public FrisquetDevice {
             const Trace* chercherTrace(byte idMsg, bool fenetreCourante = false) const {
                 for (uint16_t i = 0; i < NB_TRACES && i < indexTrace; ++i) {
                     const auto& t = traces[(indexTrace - 1U - i) % NB_TRACES];
-                    if (t.id == idMsg && (!fenetreCourante || t.fenetre == tentative)) return &t;
+                    if (t.id == idMsg && (!fenetreCourante || (t.fenetre == tentative && t.reveil == idReveil)))
+                        return &t;
                 }
                 return nullptr;
             }
@@ -140,6 +143,10 @@ class Connect : public FrisquetDevice {
         static constexpr uint32_t heureLectureEcs = 450; // HH:07:30, après le réveil de HH:07:02.
         static constexpr uint32_t intervalleRepriseHorlogeMs = 60UL * 1000UL;
         static constexpr uint32_t intervalleRepriseHorlogeEchecMs = 300UL * 1000UL;
+        // 1 000 ms entre débuts d'émission : laisse ~100 ms de marge après la fin de l'accusé
+        // chaudière (~855 ms après la fin de la trame de 23 ms, soit ~880–904 ms depuis le début).
+        static constexpr uint32_t espacementEnvoiZoneMs = 1000;
+        static constexpr uint32_t silenceApresReceptionMs = 120;
         RadioSchedule _pacCompletSchedule;
         // Début de la dernière lecture de l'état de la PAC (millis()).
         uint32_t _lastLecturePac = 0;

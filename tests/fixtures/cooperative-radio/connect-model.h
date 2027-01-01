@@ -89,6 +89,7 @@ struct Zone {
     void setTemperatureDepart(float v) { departure = v; }
     void setTemperatureConsigneDepart(float v) { target = v; }
     void publishMqtt() { ++publishes; }
+    void actualiserLivraison() {}
     void loop() { ++calls; }
 };
 struct Chaudiere {

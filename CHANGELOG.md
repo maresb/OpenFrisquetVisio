@@ -91,6 +91,13 @@
 
 ### Corrections
 
+- Commandes de zone du Connect actif : ciblage des ouvertures de réveil satellite
+  (`02:12,5`, `04:36,5`, `07:00,5`, `09:24,5`) avec recalage fin borné à `±2 s`
+  sur le statut périodique validé de la zone 1 préservé après la resynchronisation
+  `0xA029`, salve initiale réduite à cinq trames espacées de `1 000 ms`
+  (`[-1,5 s ; +3,1 s)`), élargissement progressif à 10 puis 20 trames uniquement
+  après un réveil sans confirmation, replanification en cas de saut d'horloge, et
+  garde de `120 ms` de silence après toute réception valide.
 - Horloge du Connect : resynchronisation passive sans émission sur les réponses
   `0xA029` aux satellites physiques, validation de la longueur et de la date BCD
   des réponses passives avant persistance NVS, et rattrapage coopératif `0xA02B`

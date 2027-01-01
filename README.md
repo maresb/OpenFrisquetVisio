@@ -99,16 +99,23 @@ est inconnue, il l’identifie d’abord par une lecture d’heure à `0xA02B`.
 En cas d’échec, l’échange reprend au créneau périodique. Avant synchronisation,
 les créneaux de secours sont calculés depuis le démarrage.
 
-Pour commander les satellites Frisquet physiques, le Connect émulé utilise les
-réveils fixes de l’horloge chaudière à `02:14`, `04:38`, `07:02` et `09:26`
-dans chaque cycle de dix minutes. Toutes les zones partagent une fenêtre de
-dix secondes avant à dix secondes après chaque réveil, fin exclue. Le Connect
-réserve chaque réveil à une seule zone, dans l’ordre des demandes. Après chaque
-émission, il laisse 408 ms d’écoute avant un éventuel réessai dans la même
-fenêtre. Une demande sans réponse repasse en fin de file, dans la limite de
-cinq fenêtres qui lui sont attribuées. Au démarrage, les commandes attendent la synchronisation de l’heure
-chaudière. Le Connect diffère ses lectures autour des réveils. La lecture
-horaire du mode ECS est prévue à `HH:07:30`.
+Pour commander les satellites Frisquet physiques, le Connect émulé vise les
+ouvertures de réveil à `02:12,5`, `04:36,5`, `07:00,5` et `09:24,5` dans chaque
+cycle de dix minutes de l’horloge chaudière, affinées dans une limite de ±2 s
+lorsque le statut périodique de la zone 1 a été observé à sa phase attendue
+(`HH:x0:08` à `HH:x0:17`). La première fenêtre envoie une salve courte de
+1,5 s avant l’ouverture attendue à 3,1 s après, avec des émissions espacées de
+1 000 ms (cinq trames au maximum avec une référence fraîche, dix si la référence
+d’horloge a vieilli, interrompues dès l’accusé du satellite ou de la chaudière)
+et 120 ms de silence après toute réception radio. Si aucune réponse n’est reçue,
+la fenêtre suivante s’élargit à 10 s (10 trames), puis à 20 s (`-8,5 s ; +11,5 s`,
+20 trames) sur les essais restants, soit 75 trames au maximum (80 sans référence
+fraîche) sur cinq fenêtres au lieu d’environ 230. Le Connect réserve chaque
+réveil à une seule zone, dans l’ordre des demandes. Une demande sans réponse
+repasse en fin de file, dans la limite de cinq fenêtres qui lui sont attribuées.
+Au démarrage, les commandes attendent la synchronisation de l’heure chaudière.
+Le Connect diffère ses lectures autour des réveils. La lecture horaire du mode
+ECS est prévue à `HH:07:30`.
 
 ### 🧩 Intégration Home Assistant (MQTT Discovery)
 - Découverte automatique de tous les capteurs et entités :

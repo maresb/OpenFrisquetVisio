@@ -8,10 +8,39 @@
 constexpr uint8_t Zone::MAX_FENETRES;
 
 namespace {
-constexpr uint32_t dureeEmission = 2 * RadioSchedule::physicalWakeMargin;
-constexpr uint32_t finConfirmation = dureeEmission + 5;
-constexpr uint32_t attenteHorloge = 610000;
+constexpr uint32_t cyclePeriodiqueMinMs = 540000UL;
+constexpr uint32_t delaiConfirmationMs = 5000UL;
+constexpr int64_t rattrapageOuvertureMs = 300LL;
+constexpr uint32_t attenteHorloge = 610000UL;
 uint64_t dernierOrdreCommande = 0;
+
+void margesSalve(uint8_t tentative, uint32_t maintenant, uint32_t& avantMs, uint32_t& apresMs) {
+    // 1re fenêtre resserrée autour de l'ouverture [-1,5 s ; +3,1 s) : 5 trames à 1 000 ms.
+    // Élargissement uniquement après un échec (ou si l'horloge n'a plus de référence fraîche).
+    if (tentative <= 1 && RadioSchedule::hasFineWakeReference(maintenant)) {
+        avantMs = 1500UL;
+        apresMs = 3100UL;
+    } else if (tentative <= 2) {
+        avantMs = 4500UL;
+        apresMs = 5500UL;
+    } else {
+        avantMs = 8500UL;
+        apresMs = 11500UL;
+    }
+}
+
+uint32_t calculerIdReveil(uint8_t tentative, uint32_t maintenant, uint64_t horlogeMs,
+                          bool passerFenetre = false, bool planifie = false, uint32_t idCourant = 0) {
+    uint32_t avantMs = 0, apresMs = 0;
+    margesSalve(tentative, maintenant, avantMs, apresMs);
+    uint32_t id = static_cast<uint32_t>(horlogeMs / 600000ULL) * RadioSchedule::physicalWakeCount;
+    if (passerFenetre && planifie && id <= idCourant) id = idCourant + 1;
+    const int64_t limite = passerFenetre ? -static_cast<int64_t>(avantMs) : rattrapageOuvertureMs + 1;
+    while (static_cast<int64_t>(horlogeMs) - static_cast<int64_t>(RadioSchedule::wakeOpeningBoilerMs(id, maintenant)) >= limite) {
+        ++id;
+    }
+    return id;
+}
 
 String nomPreset(Zone::MODE_ZONE mode, byte options) {
     if(mode == Zone::MODE_ZONE::AUTO) {
@@ -816,34 +845,58 @@ void Zone::actualiserDecouverte() {
     mqtt().publishAvailability(_mqttEntities.mode, pilotageDisponible());
 }
 
+void Zone::observerStatut(uint32_t receptionMillis, byte association) {
+    _associationSatellite = association;
+    if (timeStatus() == timeNotSet) return;
+    const uint32_t phaseMs = RadioSchedule::clockPhaseMsAt(receptionMillis, receptionMillis);
+    if (!RadioSchedule::validPeriodicStatusPhase(getNumeroZone(), phaseMs)) return;
+    if (_statutConnu && uint32_t(receptionMillis - _statutMillis) < cyclePeriodiqueMinMs) return;
+    _statutMillis = receptionMillis;
+    _statutConnu = true;
+    if (getNumeroZone() == 1) RadioSchedule::recordZ1PeriodicStatus(receptionMillis);
+}
+
+bool Zone::sautHorlogeDetecte(uint32_t maintenant) const {
+    if (!_fenetrePlanifiee || timeStatus() == timeNotSet) return false;
+    const int64_t attenduMs = static_cast<int64_t>(_horlogePlanifieeMs)
+        + static_cast<int64_t>(uint32_t(maintenant - _debutPeriode));
+    const int64_t sautMs = static_cast<int64_t>(RadioSchedule::boilerTimeMs(maintenant)) - attenduMs;
+    return sautMs <= -5000LL || sautMs >= 5000LL;
+}
+
+int64_t Zone::ecartReveilCourant(uint32_t maintenant, uint32_t& avantMs, uint32_t& apresMs) const {
+    margesSalve(_tentative, maintenant, avantMs, apresMs);
+    const uint64_t horlogeMs = RadioSchedule::boilerTimeMs(maintenant);
+    const uint32_t id = sautHorlogeDetecte(maintenant)
+        ? calculerIdReveil(_tentative, maintenant, horlogeMs) : _idReveil;
+    return static_cast<int64_t>(horlogeMs) - static_cast<int64_t>(RadioSchedule::wakeOpeningBoilerMs(id, maintenant));
+}
+
 bool Zone::planifierFenetre(uint32_t maintenant, bool passerFenetre) {
     if(timeStatus() == timeNotSet) return false;
-    const uint32_t heure = RadioSchedule::clockSeconds();
-    const uint32_t cycle = heure - heure % 600;
-    _ouverture = cycle + 600 + RadioSchedule::physicalWakeCenter(0) - RadioSchedule::physicalWakeMargin;
-    for(uint8_t reveil = 0; reveil < RadioSchedule::physicalWakeCount; ++reveil) {
-        const uint32_t ouverture = cycle + RadioSchedule::physicalWakeCenter(reveil) - RadioSchedule::physicalWakeMargin;
-        if(heure < ouverture + (passerFenetre ? 0 : dureeEmission)) {
-            _ouverture = ouverture;
-            break;
-        }
-    }
+    const uint8_t prochaine = _tentative + 1;
+    const uint64_t horlogeMs = RadioSchedule::boilerTimeMs(maintenant);
+    _idReveil = calculerIdReveil(prochaine, maintenant, horlogeMs, passerFenetre, _fenetrePlanifiee, _idReveil);
     _fenetrePlanifiee = true;
-    ++_tentative;
+    _tentative = prochaine;
     _debutPeriode = maintenant;
+    _horlogePlanifieeMs = horlogeMs;
     return true;
 }
 
 bool Zone::dansFenetreEmission() const {
-    return enAttente() && _fenetrePlanifiee && timeStatus() != timeNotSet
-        && RadioSchedule::clockSeconds() - _ouverture < dureeEmission;
+    if (!enAttente() || !_fenetrePlanifiee || timeStatus() == timeNotSet) return false;
+    uint32_t avantMs = 0, apresMs = 0;
+    const int64_t ecart = ecartReveilCourant(millis(), avantMs, apresMs);
+    return ecart >= -static_cast<int64_t>(avantMs) && ecart < static_cast<int64_t>(apresMs);
 }
 
 bool Zone::reserveRadioCommande() const {
     if(!enAttente() || !_fenetrePlanifiee || timeStatus() == timeNotSet) return false;
-    const auto ecoule = static_cast<int32_t>(RadioSchedule::clockSeconds() - _ouverture);
-    return ecoule >= -static_cast<int32_t>(RadioSchedule::readLeadTime)
-        && ecoule < static_cast<int32_t>(finConfirmation);
+    uint32_t avantMs = 0, apresMs = 0;
+    const int64_t ecart = ecartReveilCourant(millis(), avantMs, apresMs);
+    return ecart >= -static_cast<int64_t>(avantMs + RadioSchedule::readLeadTime * 1000UL)
+        && ecart < static_cast<int64_t>(apresMs + delaiConfirmationMs);
 }
 
 void Zone::remettreCommandeEnFile() {
@@ -878,7 +931,16 @@ void Zone::actualiserLivraison() {
     const uint32_t maintenant = millis();
     if(!enAttente()) return;
     if(_fenetrePlanifiee) {
-        if(static_cast<int32_t>(RadioSchedule::clockSeconds() - _ouverture) < static_cast<int32_t>(finConfirmation)) return;
+        if(sautHorlogeDetecte(maintenant)) {
+            RadioSchedule::clearZ1PeriodicStatus();
+            _fenetrePlanifiee = false;
+            --_tentative;
+            planifierFenetre(maintenant);
+            publishMqtt();
+            return;
+        }
+        uint32_t avantMs = 0, apresMs = 0;
+        if(ecartReveilCourant(maintenant, avantMs, apresMs) < static_cast<int64_t>(apresMs + delaiConfirmationMs)) return;
         _fenetrePlanifiee = false;
         _debutPeriode = maintenant;
         if(_tentative == MAX_FENETRES) {
@@ -991,10 +1053,13 @@ String Zone::suiviJson() const {
     if(enAttente()) {
         doc["synchronisation"] = !_fenetrePlanifiee;
         doc["max_tentatives"] = MAX_FENETRES;
-        const uint32_t ecoule = millis() - _debutPeriode;
-        const auto secondes = static_cast<int32_t>(_ouverture + finConfirmation - RadioSchedule::clockSeconds());
+        const uint32_t maintenant = millis();
+        const uint32_t ecoule = sautHorlogeDetecte(maintenant) ? 0 : uint32_t(maintenant - _debutPeriode);
+        uint32_t avantMs = 0, apresMs = 0;
+        const int64_t ecart = ecartReveilCourant(maintenant, avantMs, apresMs);
+        const int64_t restantMs = static_cast<int64_t>(apresMs + delaiConfirmationMs) - ecart;
         const uint32_t restant = _fenetrePlanifiee
-            ? (secondes > 0 ? static_cast<uint32_t>(secondes) * 1000 : 0)
+            ? (restantMs > 0 ? static_cast<uint32_t>(restantMs) : 0)
             : (attenteHorloge > ecoule ? attenteHorloge - ecoule : 0);
         doc["duree_ms"] = _fenetrePlanifiee ? ecoule + restant : attenteHorloge;
         doc["restant_ms"] = restant;

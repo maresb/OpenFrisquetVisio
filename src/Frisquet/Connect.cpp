@@ -45,8 +45,9 @@ bool Connect::envoyerZone(Zone& zone) {
         envoi.revision = zone.revisionCommande();
         envoi.generationRadio = radio().operationGeneration();
     }
-    if(envoi.tentative != zone.tentative()) {
+    if(envoi.tentative != zone.tentative() || envoi.idReveil != zone.idReveilCommande()) {
         envoi.tentative = zone.tentative();
+        envoi.idReveil = zone.idReveilCommande();
         envoi.essai = 0;
         envoi.relaye = false;
     }
@@ -83,6 +84,8 @@ bool Connect::envoyerZone(Zone& zone) {
     // Le gestionnaire traite l'accusé comme tout autre paquet reçu. La radio
     // reste disponible pour les autres échanges pendant toute l'attente.
     const uint32_t instantTx = millis();
+    _aDejaEmis = true;
+    _lastEnvoiZone = instantTx;
     FrisquetRadio::interruptReceive = true;
     const auto resultat = radio().transmit(reinterpret_cast<byte*>(&trame), sizeof(trame));
     FrisquetRadio::receivedFlag = false;
@@ -100,7 +103,9 @@ bool Connect::envoyerZone(Zone& zone) {
     envoi.etat = EtatEnvoi::Emis;
     logRadio(false, reinterpret_cast<const byte*>(&trame), sizeof(trame));
     envoi.messages[message / 8] |= 1U << (message % 8);
-    envoi.traces[envoi.indexTrace++ % Envoi::NB_TRACES] = {instantTx, message, envoi.tentative, ++envoi.essai};
+    envoi.traces[envoi.indexTrace++ % Envoi::NB_TRACES] = {
+        instantTx, envoi.idReveil, message, envoi.tentative, ++envoi.essai
+    };
     return true;
 }
 
@@ -279,7 +284,11 @@ bool Connect::applyBoilerDate(const byte* data, size_t length, uint8_t expectedB
     const size_t prefix = sizeof(FrisquetRadio::RadioTrameHeader) + 1;
     if (!data || expectedBytes < 6 || length != prefix + expectedBytes
         || data[2] != getIdAssociation() || data[prefix - 1] != expectedBytes) return false;
-    return setDateRecue(data + prefix);
+    if (!setDateRecue(data + prefix)) return false;
+    _zone1.actualiserLivraison();
+    _zone2.actualiserLivraison();
+    _zone3.actualiserLivraison();
+    return true;
 }
 
 bool Connect::applyConsumption(const byte* data, size_t length) {
@@ -907,6 +916,7 @@ bool Connect::radioReserveePourSatellite() const {
 }
 
 void Connect::loop() {
+    const bool horlogeARecaler = RadioSchedule::clockNeedsSync(millis());
     if (sendPendingModeEcs()) return;
     if (getConfig().useConnectPassive() || !estAssocie() || radio().busy()
         || _readKind != ReadKind::None || radioReserveePourSatellite()) return;
@@ -929,7 +939,7 @@ void Connect::loop() {
     }
     const bool silence = RadioSchedule::quietWindow(RadioSchedule::clockSeconds());
     const uint32_t delaiHorloge = _echecRepriseHorloge ? intervalleRepriseHorlogeEchecMs : intervalleRepriseHorlogeMs;
-    if (RadioSchedule::clockNeedsSync(millis())
+    if (horlogeARecaler
         && (timeStatus() == timeNotSet || !silence)
         && millis() - _lastTentativeHorloge >= delaiHorloge) {
         _lastTentativeHorloge = millis();
@@ -1220,6 +1230,7 @@ void Connect::verifierContexteEcoute() {
     if(_generationEcoute == radio().operationGeneration()) return;
     _generationEcoute = radio().operationGeneration();
     _lectureStatut.zone = 0;
+    RadioSchedule::clearZ1PeriodicStatus();
     _zone1.oublierStatut();
     _zone2.oublierStatut();
     _zone3.oublierStatut();
@@ -1246,6 +1257,9 @@ void Connect::observerSatellite(const byte* donnees, size_t taille) {
             if (setDateRecue(donnees + 11)) {
                 confirmerIdentiteChaudiere(h.idExpediteur);
                 planifierRelanceInitiale();
+                _zone1.actualiserLivraison();
+                _zone2.actualiserLivraison();
+                _zone3.actualiserLivraison();
             }
         }
         return;
@@ -1278,7 +1292,8 @@ void Connect::observerSatellite(const byte* donnees, size_t taille) {
         || taille != sizeof(h) + 1 + sizeof(Zone::BlocZone) || contenu[0] != sizeof(Zone::BlocZone)) return;
     auto& envoi = _envois[zone.getNumeroZone() - 1];
     if(envoi.revision != zone.revisionCommande() || envoi.tentative != zone.tentative()
-        || envoi.generationRadio != _generationEcoute || !envoi.chercherTrace(h.idMessage, true)) return;
+        || envoi.idReveil != zone.idReveilCommande() || envoi.generationRadio != _generationEcoute
+        || !envoi.chercherTrace(h.idMessage, true)) return;
     const auto attendu = zone.blocDemande();
     if(memcmp(contenu + 1, &attendu, sizeof(attendu)) == 0) {
         zone.apprendreAssociationSatellite(h.idAssociation);
@@ -1322,9 +1337,9 @@ void Connect::envoiZones() {
     if(!_zone1.enAttente() && !_zone2.enAttente() && !_zone3.enAttente()) return;
     if(getConfig().useConnectPassive() || !estAssocie() || radio().busy()
         || radio().hasPendingPacket()) return;
-    // Garder la même durée d’écoute que FrisquetRadio::receiveExpected à 25 kbit/s.
-    constexpr uint32_t ecouteApresEnvoiMs = 408;
-    if(_aDejaEmis && millis() - _lastEnvoiZone < ecouteApresEnvoiMs) return;
+    const uint32_t maintenant = millis();
+    if(_aDejaEmis && maintenant - _lastEnvoiZone < espacementEnvoiZoneMs) return;
+    if(radio().hasValidReception() && maintenant - radio().lastValidReceptionMs() < silenceApresReceptionMs) return;
     // Les créneaux d’émission programmés ne concernent que les satellites virtuels.
     const uint32_t heure = RadioSchedule::clockSeconds();
     if((getConfig().useSatelliteZ1() && getConfig().useSatelliteVirtualZ1() && RadioSchedule::satelliteWindow(heure, 1))
@@ -1332,29 +1347,45 @@ void Connect::envoiZones() {
         || (getConfig().useSatelliteZ3() && getConfig().useSatelliteVirtualZ3() && RadioSchedule::satelliteWindow(heure, 3))) return;
     Zone* zones[] = {&_zone1, &_zone2, &_zone3};
     const bool actives[] = {getConfig().useZone1(), getConfig().useZone2(), getConfig().useZone3()};
-    Zone* eligible[3] = {};
+    const auto piloteConnect = [&](uint8_t i) {
+        return actives[i] && zones[i]->getSource() == Zone::CONNECT && zones[i]->enAttente() && zones[i]->fenetrePlanifiee();
+    };
+    bool reveilActif = false;
+    uint32_t reveil = 0;
+    for(uint8_t i = 0; i < 3; ++i) {
+        if(!piloteConnect(i) || !zones[i]->dansFenetreEmission()) continue;
+        if(!reveilActif || static_cast<int32_t>(zones[i]->idReveilCommande() - reveil) < 0) {
+            reveilActif = true;
+            reveil = zones[i]->idReveilCommande();
+        }
+    }
+    if(!reveilActif) return;
     Zone* premiere = nullptr;
     for(uint8_t i = 0; i < 3; ++i) {
-        Zone* zone = zones[i];
-        if(!actives[i] || zone->getSource() != Zone::CONNECT || !zone->dansFenetreEmission()) continue;
-        eligible[i] = zone;
-        if(!premiere || zone->ordreCommande() < premiere->ordreCommande()) premiere = zone;
+        if(piloteConnect(i) && zones[i]->idReveilCommande() == reveil
+            && (!premiere || zones[i]->ordreCommande() < premiere->ordreCommande())) premiere = zones[i];
     }
     if(!premiere) return;
-    if(!_zoneDuReveil || _reveilReserve != premiere->ouvertureCommande()) {
+    if(!_zoneDuReveil || _reveilReserve != reveil) {
         _zoneDuReveil = premiere;
-        _reveilReserve = premiere->ouvertureCommande();
+        _reveilReserve = reveil;
         _revisionDuReveil = premiere->revisionCommande();
         premiere->remettreCommandeEnFile();
     }
-    for(Zone* zone : eligible) {
-        if(!zone) continue;
-        if(zone != _zoneDuReveil || zone->revisionCommande() != _revisionDuReveil) {
-            zone->reporterFenetre();
-        } else if(zone->dansFenetreEmission() && envoyerZone(*zone)) {
-            _aDejaEmis = true;
-            _lastEnvoiZone = millis();
+    for(uint8_t i = 0; i < 3; ++i) {
+        if(piloteConnect(i) && zones[i]->idReveilCommande() == reveil
+            && (zones[i] != _zoneDuReveil || zones[i]->revisionCommande() != _revisionDuReveil)) {
+            zones[i]->reporterFenetre();
         }
+    }
+    const uint32_t maintenantTx = millis();
+    if(radio().hasPendingPacket()
+        || (_aDejaEmis && maintenantTx - _lastEnvoiZone < espacementEnvoiZoneMs)
+        || (radio().hasValidReception() && maintenantTx - radio().lastValidReceptionMs() < silenceApresReceptionMs)) return;
+    if(_zoneDuReveil->enAttente() && _zoneDuReveil->fenetrePlanifiee()
+        && _zoneDuReveil->idReveilCommande() == reveil && _zoneDuReveil->revisionCommande() == _revisionDuReveil
+        && _zoneDuReveil->dansFenetreEmission()) {
+        envoyerZone(*_zoneDuReveil);
     }
 }
 
