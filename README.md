@@ -9,7 +9,11 @@ L'[historique des versions publiées](https://github.com/FreedomNX/OpenFrisio/re
 est généré automatiquement et joint aux releases.
 
 Les échanges avec la chaudière utilisent le mode **FSK à 868,96 MHz** des puces
-radio, et non la modulation LoRa ni un réseau LoRaWAN. Les fonctions disponibles
+radio, et non la modulation LoRa ni un réseau LoRaWAN. Sur cette sous-bande
+européenne (`868,7–869,2 MHz`), le firmware limite explicitement la puissance
+d’émission (`+10 dBm` sans amplificateur externe sur V3, V4 standard `USE_NONE_PA`
+et LilyGo, `0 dBm` devant le FEM KCT8103L de la Heltec V4.3 ou `USE_GC1109_PA`
+afin de viser `~+11..+13 dBm` sous `25 mW PAR`). Les fonctions disponibles
 dépendent du mode choisi et des données effectivement reçues de l'installation.
 
 ---

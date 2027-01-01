@@ -10,9 +10,15 @@ class Radio {
 
     public:
         static constexpr uint8_t MAX_RX_PACKET_LENGTH = RadioCrc::MAX_PAYLOAD;
+        static constexpr int16_t ERR_TX_NOT_CONFIGURED = -32002;
         Radio();
         void init(float rxBandwidth = RadioSettings::DEFAULT_RX_BANDWIDTH,
                   bool lnaBypass = RadioSettings::DEFAULT_LNA_BYPASS);
+
+        int16_t preflightTransmit(size_t len) const {
+            if (len > MAX_RX_PACKET_LENGTH) return RADIOLIB_ERR_PACKET_TOO_LONG;
+            return _txConfigured ? RADIOLIB_ERR_NONE : ERR_TX_NOT_CONFIGURED;
+        }
 
         int16_t startReceive() { return _radio.startReceive(); }
         int16_t receive(uint8_t data[], size_t len);
@@ -54,6 +60,7 @@ class Radio {
         PacketRadio _radio;
         float _lastPacketRSSI = NAN;
         bool _hasValidReception = false;
+        bool _txConfigured = false;
         uint32_t _lastValidReceptionMs = 0;
         uint32_t _lastActivityMs = 0;
 };

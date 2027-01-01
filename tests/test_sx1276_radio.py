@@ -87,6 +87,7 @@ class SX1276 {public:
 };
 class Radio {public:
     static constexpr size_t MAX_RX_PACKET_LENGTH=RadioCrc::MAX_PAYLOAD;
+    static constexpr int16_t ERR_TX_NOT_CONFIGURED=-32002;
     struct PacketRadio:public SX1276 {
         uint16_t lastRxIrq=0;size_t lastRxLength=0;uint8_t lastRxOffset=0;
         uint8_t raw[RadioCrc::RAW_LENGTH]={};size_t rawLength=0;RadioCrc::Result crcResult;
@@ -96,8 +97,12 @@ class Radio {public:
     };
     PacketRadio _radio;
     uint32_t _lastActivityMs=0, _lastValidReceptionMs=0;
-    bool _hasValidReception=false;
+    bool _hasValidReception=false, _txConfigured=true;
     float _lastPacketRSSI=0;
+    int16_t preflightTransmit(size_t len)const{
+        if(len>MAX_RX_PACKET_LENGTH)return RADIOLIB_ERR_PACKET_TOO_LONG;
+        return _txConfigured?RADIOLIB_ERR_NONE:ERR_TX_NOT_CONFIGURED;
+    }
     int16_t finishReceive(int16_t,const char*,const uint8_t*,size_t);
     bool hasReceivedPacket();
     int16_t transmit(byte*,size_t);

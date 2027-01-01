@@ -154,9 +154,8 @@ int16_t Radio::PacketRadio::readData(uint8_t* data, size_t len) {
 #endif
 
 int16_t Radio::transmit(byte data[], size_t len) {
-#if defined(RADIO_SX1276)
-    if(len > MAX_RX_PACKET_LENGTH) return RADIOLIB_ERR_PACKET_TOO_LONG;
-#endif
+    const int16_t preflight = preflightTransmit(len);
+    if (preflight != RADIOLIB_ERR_NONE) return preflight;
     // Restaurer le format sur l'air : longueur variable et CRC matériel.
     int16_t result = _radio.standby();
     if (result != RADIOLIB_ERR_NONE) return result;
@@ -248,20 +247,27 @@ int16_t Radio::finishReceive(int16_t result, const char* operation, const uint8_
     return result;
 }
 
-#if defined(WIFI_LORA_32_V4) && defined(USE_KCT8103L_PA)
+#if defined(WIFI_LORA_32_V4) && (defined(USE_KCT8103L_PA) || defined(USE_GC1109_PA))
 namespace {
-constexpr uint8_t KCT8103L_POWER_PIN = GPIO_NUM_7;
-constexpr uint8_t KCT8103L_ENABLE_PIN = GPIO_NUM_2;
-constexpr uint8_t KCT8103L_CTX_PIN = GPIO_NUM_5;
-}
-#endif
+constexpr uint8_t FEM_POWER_PIN = GPIO_NUM_7;
+constexpr uint8_t FEM_ENABLE_PIN = GPIO_NUM_2;
 
-#if defined(WIFI_LORA_32_V4) && defined(USE_GC1109_PA)
-// Heltec WiFi LoRa 32 V4 avec FEM GC1109 : alimentation GPIO7, enable GPIO2,
-// sélection TX GPIO46 (LOW = réception, HIGH = émission).
-namespace {
-constexpr uint8_t GC1109_POWER_PIN = GPIO_NUM_7;
-constexpr uint8_t GC1109_ENABLE_PIN = GPIO_NUM_2;
+void resetFem(uint8_t controlPin) {
+    pinMode(controlPin, OUTPUT);
+    digitalWrite(controlPin, LOW);
+    pinMode(FEM_ENABLE_PIN, OUTPUT);
+    digitalWrite(FEM_ENABLE_PIN, LOW);
+    pinMode(FEM_POWER_PIN, OUTPUT);
+    digitalWrite(FEM_POWER_PIN, LOW);
+    delay(20);
+    digitalWrite(FEM_POWER_PIN, HIGH);
+    digitalWrite(FEM_ENABLE_PIN, HIGH);
+    delay(5);
+}
+#if defined(USE_KCT8103L_PA)
+constexpr uint8_t KCT8103L_CTX_PIN = GPIO_NUM_5;
+#endif
+#if defined(USE_GC1109_PA)
 constexpr uint8_t GC1109_TX_EN_PIN = GPIO_NUM_46;
 const uint32_t gc1109RfSwitchPins[Module::RFSWITCH_MAX_PINS] = {
     GC1109_TX_EN_PIN, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC
@@ -272,22 +278,20 @@ const Module::RfSwitchMode_t gc1109RfSwitchTable[] = {
     { Module::MODE_TX,   { HIGH } },
     END_OF_MODE_TABLE,
 };
+#endif
 }
 #endif
 
 Radio::Radio() : _radio(new Module(RADIO_NSS, RADIO_IRQ, RADIO_RST, RADIO_GPIO)) {}
 
 void Radio::init(float rxBandwidth, bool lnaBypass) {
+    (void)lnaBypass;
+    _txConfigured = false;
 #if defined(RADIO_SX1276)
     SPI.begin(RADIO_SCK, RADIO_MISO, RADIO_MOSI, RADIO_NSS);
 #endif
 #if defined(WIFI_LORA_32_V4) && defined(USE_KCT8103L_PA)
-    // Heltec WiFi LoRa 32 V4.3: power and enable the KCT8103L FEM.
-    pinMode(KCT8103L_POWER_PIN, OUTPUT);
-    digitalWrite(KCT8103L_POWER_PIN, HIGH);
-    pinMode(KCT8103L_ENABLE_PIN, OUTPUT);
-    digitalWrite(KCT8103L_ENABLE_PIN, HIGH);
-
+    resetFem(KCT8103L_CTX_PIN);
     // PA_CTX high selects RX bypass when DIO2 is low, and TX when DIO2 is
     // high. beginFSK() configures the SX1262 to control DIO2 automatically.
     const uint32_t rfSwitchPins[Module::RFSWITCH_MAX_PINS] = {
@@ -309,22 +313,33 @@ void Radio::init(float rxBandwidth, bool lnaBypass) {
     info("[RADIO] KCT8103L : bypass du LNA %s en réception.", lnaBypass ? "activé" : "désactivé");
 #endif
 #if defined(WIFI_LORA_32_V4) && defined(USE_GC1109_PA)
-    pinMode(GC1109_POWER_PIN, OUTPUT);
-    digitalWrite(GC1109_POWER_PIN, HIGH);
-    pinMode(GC1109_ENABLE_PIN, OUTPUT);
-    digitalWrite(GC1109_ENABLE_PIN, HIGH);
+    resetFem(GC1109_TX_EN_PIN);
     _radio.setRfSwitchTable(gc1109RfSwitchPins, gc1109RfSwitchTable);
     info("[RADIO] GC1109 : FEM alimenté, TX_EN sur GPIO%d.", GC1109_TX_EN_PIN);
 #endif
 
+    // beginFSK() réinitialise déjà la puce radio (SX1262 / SX1276).
     const int16_t initResult = _radio.beginFSK();
     if(initResult != RADIOLIB_ERR_NONE) {
         error("[RADIO] Échec initialisation FSK : %d", initResult);
         return;
     }
-    _radio.setFrequency(868.96);
-    _radio.setBitRate(25.0);
-    _radio.setFrequencyDeviation(50.0);
+    const int16_t freqResult = _radio.setFrequency(868.96);
+    const int16_t brResult = _radio.setBitRate(25.0);
+    const int16_t devResult = _radio.setFrequencyDeviation(50.0);
+    const int8_t txPowerDbm = RadioSettings::defaultTxPowerDbm();
+    const int16_t powerResult = _radio.setOutputPower(txPowerDbm);
+    if (freqResult != RADIOLIB_ERR_NONE || brResult != RADIOLIB_ERR_NONE || devResult != RADIOLIB_ERR_NONE) {
+        error("[RADIO] Échec configuration modem TX (freq=%d, debit=%d, dev=%d) : émission désactivée.",
+              freqResult, brResult, devResult);
+    } else if (powerResult != RADIOLIB_ERR_NONE) {
+        error("[RADIO] Échec configuration puissance TX %d dBm (%d) : émission désactivée.",
+              static_cast<int>(txPowerDbm), powerResult);
+    } else {
+        _txConfigured = true;
+        info("[RADIO] Puissance TX configurée : %d dBm%s.", static_cast<int>(txPowerDbm),
+             RadioSettings::hasExternalPa() ? " (PA externe actif, <= 25 mW PAR)" : "");
+    }
     if (!RadioSettings::validRxBandwidth(rxBandwidth)) rxBandwidth = RadioSettings::DEFAULT_RX_BANDWIDTH;
     const int16_t bandwidthResult = _radio.setRxBandwidth(rxBandwidth);
     if (bandwidthResult != RADIOLIB_ERR_NONE) {
