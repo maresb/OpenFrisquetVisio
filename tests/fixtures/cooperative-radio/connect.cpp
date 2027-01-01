@@ -782,6 +782,130 @@ int main() {
         tick(packet, 420);
         assert(packet._radio.busy());
     }
+
+    // Rattrapage coopératif 0xA02B : repli 0x80 → 0x84 sur PAC non encore identifiée,
+    // et rejet d'une réponse portant une mauvaise association (56 != 55).
+    {
+        FrisquetManager unsynced;
+        unsynced._cfg.known = false;
+        unsynced._connect._initialReadPending = false;
+        unsynced._connect._lastTentativeHorloge = 1000;
+        clockState = timeNotSet;
+        seconds = 0;
+        tick(unsynced, 60000);
+        assert(!unsynced._radio.busy());
+        tick(unsynced, 61000);
+        assert(unsynced._radio.busy());
+        tick(unsynced, 61030);
+        assert(address(unsynced._radio) == 0xA02B && unsynced._radio.sent.back()[0] == 0x80);
+        // Une réponse d'une autre association (56 != 55) ne doit ni régler l'horloge ni confirmer 0x80.
+        auto badAssoc = reply(unsynced._radio);
+        badAssoc.data[2] = 56;
+        memcpy(badAssoc.data.data() + 7, "\x26\x11\x19\x09\x50\x13", 6);
+        unsynced._radio.packets.push_back(badAssoc);
+        tick(unsynced, 61040);
+        assert(unsynced._connect.datesRecues == 0 && clockState == timeNotSet && !unsynced._cfg.boilerIdKnown());
+        // Deuxième tentative automatique sur l'identifiant alternatif 0x84 (PAC).
+        tick(unsynced, 61140);
+        assert(unsynced._radio.busy());
+        tick(unsynced, 61170);
+        assert(address(unsynced._radio) == 0xA02B && unsynced._radio.sent.back()[0] == 0x84);
+        auto pacDate = reply(unsynced._radio);
+        memcpy(pacDate.data.data() + 7, "\x26\x11\x19\x09\x50\x13", 6);
+        unsynced._radio.packets.push_back(pacDate);
+        tick(unsynced, 61180);
+        assert(unsynced._connect.datesRecues == 1 && clockState == 1);
+        assert(unsynced._cfg.boilerIdKnown() && unsynced._cfg.boilerId() == 0x84 && unsynced._cfg.saves == 1);
+        // Le passage 0x80 → 0x84 relance immédiatement la découverte initiale PAC (0x7541..0x7BA8),
+        // débloquant la télémétrie PAC étendue et les commandes ECS.
+        assert(unsynced._connect._initialReadPending && unsynced._radio.busy());
+        std::vector<uint16_t> pacInitRegs;
+        const std::vector<uint16_t> expectedPacInit = {0x7541, 0x7aba, 0xa02e, 0xa0fc, 0x7b70, 0x7aa8, 0x7b8c, 0x7ba8};
+        const size_t sentBeforeInit = unsynced._radio.sent.size();
+        for (uint32_t t = 61190; t <= 64000 && (pacInitRegs.size() < expectedPacInit.size() || unsynced._radio.busy()); t += 10) {
+            tick(unsynced, t);
+            if (unsynced._radio.sent.size() == sentBeforeInit + pacInitRegs.size()) continue;
+            assert(unsynced._radio.sent.back()[0] == 0x84);
+            pacInitRegs.push_back(address(unsynced._radio));
+            unsynced._radio.packets.push_back(reply(unsynced._radio));
+        }
+        assert(pacInitRegs == expectedPacInit && !unsynced._connect._initialReadPending);
+        assert(unsynced._connect._boilerFirmware.extendedHeatPumpBlocks() && unsynced._connect.canSendModeECS());
+
+        // Si ni 0x80 ni 0x84 ne répond, espacer les reprises à 300 s pour ménager le canal.
+        FrisquetManager silent;
+        silent._cfg.known = false;
+        silent._connect._initialReadPending = false;
+        silent._connect._lastTentativeHorloge = 1000;
+        clockState = timeNotSet;
+        for (uint32_t t = 61000; t <= 67000; t += 10) tick(silent, t);
+        assert(!silent._radio.busy() && silent._connect._echecRepriseHorloge && silent._radio.sent.size() == 4);
+        tick(silent, 61000 + 60000);
+        assert(!silent._radio.busy() && silent._radio.sent.size() == 4);
+        tick(silent, 61000 + 300000);
+        assert(silent._radio.busy());
+
+        // PAC déjà connue en 0x84 mais indisponible pendant tout le démarrage : dès que la
+        // reprise 0xA02B aboutit, relancer une fois la collecte initiale pour découvrir le
+        // firmware 36.xx, les blocs PAC étendus et l'écriture du mode ECS.
+        FrisquetManager knownPacOffline;
+        knownPacOffline._cfg.boiler = 0x84;
+        knownPacOffline._cfg.known = true;
+        clockState = timeNotSet;
+        seconds = 0;
+        uint32_t tEndBoot = 0;
+        for (uint32_t t = 0; t <= 120000; t += 10) {
+            tick(knownPacOffline, t);
+            tEndBoot = t;
+            if (!knownPacOffline._connect._initialReadPending && !knownPacOffline._radio.busy()) break;
+        }
+        assert(!knownPacOffline._connect._initialReadPending && !knownPacOffline._connect._boilerFirmware.known);
+        assert(!knownPacOffline._connect.canSendModeECS());
+        const size_t afterOfflineBoot = knownPacOffline._radio.sent.size();
+        const uint32_t tDate = tEndBoot + 60000;
+        tick(knownPacOffline, tDate);
+        assert(knownPacOffline._radio.busy());
+        tick(knownPacOffline, tDate + 30);
+        assert(address(knownPacOffline._radio) == 0xA02B && knownPacOffline._radio.sent.back()[0] == 0x84);
+        auto recoveredDate = reply(knownPacOffline._radio);
+        memcpy(recoveredDate.data.data() + 7, "\x26\x11\x19\x09\x50\x13", 6);
+        knownPacOffline._radio.packets.push_back(recoveredDate);
+        tick(knownPacOffline, tDate + 40);
+        assert(knownPacOffline._connect.datesRecues == 1 && knownPacOffline._connect._initialReadPending);
+        std::vector<uint16_t> recoveredRegs;
+        const size_t beforeRecoveryInit = knownPacOffline._radio.sent.size();
+        for (uint32_t t = tDate + 50; t <= tDate + 4000 && (recoveredRegs.size() < expectedPacInit.size() || knownPacOffline._radio.busy()); t += 10) {
+            tick(knownPacOffline, t);
+            if (knownPacOffline._radio.sent.size() == beforeRecoveryInit + recoveredRegs.size()) continue;
+            recoveredRegs.push_back(address(knownPacOffline._radio));
+            knownPacOffline._radio.packets.push_back(reply(knownPacOffline._radio));
+        }
+        assert(recoveredRegs == expectedPacInit && !knownPacOffline._connect._initialReadPending);
+        assert(knownPacOffline._connect._boilerFirmware.extendedHeatPumpBlocks() && knownPacOffline._connect.canSendModeECS());
+        assert(afterOfflineBoot > 0);
+
+        // Même reprise si la première réponse après l'indisponibilité au démarrage est la lecture
+        // périodique Information (0x7ABA) suivie de Status (0xA02E) : la fin de Status ne doit
+        // jamais annuler _initialReadPending armé par Information.
+        FrisquetManager infoFirstPac;
+        infoFirstPac._cfg.boiler = 0x84;
+        infoFirstPac._cfg.known = true;
+        clockState = 1;
+        seconds = 0;
+        bool pacOnline = false;
+        size_t seenSent = 0;
+        for (uint32_t t = 0; t <= 220000; t += 10) {
+            seconds = t / 1000;
+            tick(infoFirstPac, t);
+            if (infoFirstPac._radio.sent.size() == seenSent) continue;
+            seenSent = infoFirstPac._radio.sent.size();
+            const uint16_t a = address(infoFirstPac._radio);
+            if (!pacOnline && a == 0x7aba && t >= 175000) pacOnline = true;
+            if (pacOnline) infoFirstPac._radio.packets.push_back(reply(infoFirstPac._radio));
+        }
+        assert(infoFirstPac._connect._boilerFirmware.extendedHeatPumpBlocks() && infoFirstPac._connect.canSendModeECS());
+    }
+
     puts("OK : démarrage et planification Connect, progression des services pendant les attentes, "
          "limites des tentatives, annulation, consigne ECS, bornes et absence de rattrapage");
 }

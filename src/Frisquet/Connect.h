@@ -85,6 +85,7 @@ class Connect : public FrisquetDevice {
         bool setConsommationAnnuelle(const byte* donnees, size_t length, bool anneePrecedente = false);
         bool applyInformation(const byte* data, size_t length, const uint32_t* zoneChanges = nullptr);
         bool applyBoilerStatus(const byte* data, size_t length);
+        bool applyBoilerDate(const byte* data, size_t length, uint8_t expectedBytes = 6);
         bool applyConsumption(const byte* data, size_t length);
         bool applyEcs(const byte* data, size_t length);
 
@@ -122,6 +123,7 @@ class Connect : public FrisquetDevice {
                 return nullptr;
             }
         } _envois[3];
+        struct { uint32_t ms; byte chaudiere, zone, association, message; } _lectureStatut = {};
         void journaliserConfirmationZone(Zone& zone, uint32_t ackMillis, const byte* idMessage = nullptr);
         Zone* _zoneDuReveil = nullptr;
         uint32_t _reveilReserve = 0, _revisionDuReveil = 0;
@@ -130,19 +132,39 @@ class Connect : public FrisquetDevice {
         uint32_t _lastRecuperationModeECS = 0;
         uint32_t _lastRecuperationConsommation = 0;
         uint32_t _lastEnvoiZone = 0;
+        uint32_t _lastTentativeHorloge = 0;
+        bool _echecRepriseHorloge = false;
         RadioSchedule _temperatureSchedules[3];
         RadioSchedule _consommationSchedule;
         RadioSchedule _ecsSchedule;
         static constexpr uint32_t heureLectureEcs = 450; // HH:07:30, après le réveil de HH:07:02.
+        static constexpr uint32_t intervalleRepriseHorlogeMs = 60UL * 1000UL;
+        static constexpr uint32_t intervalleRepriseHorlogeEchecMs = 300UL * 1000UL;
         RadioSchedule _pacCompletSchedule;
         // Début de la dernière lecture de l'état de la PAC (millis()).
         uint32_t _lastLecturePac = 0;
-        bool _initialReadPending = true;
+        uint8_t _initialReadBoiler = 0, _essaisFirmwareAir = 0;
+        bool _initialReadPending = true, _initialCollectionActive = false;
+        bool _initialReRunPending = false, _relanceFirmware = false;
+        void planifierRelanceInitiale() {
+            if (!_relanceFirmware) return;
+            _relanceFirmware = false;
+            if (_initialCollectionActive) _initialReRunPending = true;
+            else _initialReadPending = true;
+        }
+        void confirmerIdentiteChaudiere(uint8_t id) {
+            const uint8_t avant = getConfig().boilerId();
+            confirmerChaudiere(id);
+            if (getConfig().boilerId() != avant) {
+                _essaisFirmwareAir = 0;
+                _relanceFirmware = true;
+            }
+        }
         // Pac* : blocs lus par la box Connect sur une pompe à chaleur (0x7B70, 0x7B8C, 0x7BA8), plus 0x7AA8 (zone 1 vue par la PAC : ambiante et
         // consigne reçues, consigne d'eau, demande de chauffe). Décodés par
         // PompeAChaleur (Chaudiere::pac()).
         enum class ReadKind : uint8_t { Firmware, Information, Status, Consumption, Annual, PreviousAnnual, Ecs,
-                                        PacEtat, PacZone, PacCompteurs, PacReglages, None };
+                                        PacEtat, PacZone, PacCompteurs, PacReglages, Date, None };
         static bool lectureConsommation(ReadKind kind) {
             return kind == ReadKind::Consumption || kind == ReadKind::Annual || kind == ReadKind::PreviousAnnual;
         }

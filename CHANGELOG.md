@@ -91,6 +91,12 @@
 
 ### Corrections
 
+- Horloge du Connect : resynchronisation passive sans émission sur les réponses
+  `0xA029` aux satellites physiques, validation de la longueur et de la date BCD
+  des réponses passives avant persistance NVS, et rattrapage coopératif `0xA02B`
+  espacé (incluant le repli `0x80`/`0x84` et la relance de la lecture de version
+  après indisponibilité initiale ou changement d'appareil) lorsque l'heure manque
+  ou n'a plus été rafraîchie.
 - Commandes de zone du Connect actif : journalisation en une ligne de chaque
   commande confirmée (phase sur l'horloge synchronisée, délai en ms depuis le
   statut du satellite, délai d'accusé et satellite ayant répondu) et arrêt

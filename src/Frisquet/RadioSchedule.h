@@ -11,6 +11,7 @@ public:
     static constexpr uint32_t physicalWakeMargin = 10;
     // Une lecture coopérative peut attendre 5 × (30 + 5 × 408) ms.
     static constexpr uint32_t readLeadTime = 12;
+    static constexpr uint32_t clockRefreshPeriodMs = 35UL * 60UL * 1000UL;
 
     static bool recordClockSync(uint32_t epochSeconds, uint32_t atMillis,
                                 int32_t& driftMsOut, uint32_t& elapsedMsOut) {
@@ -33,6 +34,12 @@ public:
     }
 
     static void resetClockSync() { clockSync() = ClockSync{}; }
+
+    static bool clockNeedsSync(uint32_t nowMillis) {
+        if (timeStatus() == timeNotSet) return true;
+        const auto& s = clockSync();
+        return s.valid && uint32_t(nowMillis - s.atMs) >= clockRefreshPeriodMs;
+    }
 
     static uint64_t boilerTimeMs(uint32_t nowMillis = millis()) {
         if (timeStatus() == timeNotSet) return nowMillis;
