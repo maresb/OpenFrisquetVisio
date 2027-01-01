@@ -181,6 +181,7 @@ class Connect : public FrisquetDevice {
         // Une collecte parcourt un intervalle contigu de lectures ; None signifie repos.
         ReadKind _readKind = ReadKind::None, _lastRead = ReadKind::None;
         uint8_t _readAttempts = 0, _readAssociation = 0, _readBoiler = 0;
+        bool _boilerReadSilent = false, _readCollectionHadReply = false;
         uint32_t _readDeadline = 0, _readGeneration = 0;
         uint32_t _readZoneChanges[3] = {};
         uint8_t _modeECSFrameBits = 0x01;

@@ -13,7 +13,10 @@ radio, et non la modulation LoRa ni un réseau LoRaWAN. Sur cette sous-bande
 européenne (`868,7–869,2 MHz`), le firmware limite explicitement la puissance
 d’émission (`+10 dBm` sans amplificateur externe sur V3, V4 standard `USE_NONE_PA`
 et LilyGo, `0 dBm` devant le FEM KCT8103L de la Heltec V4.3 ou `USE_GC1109_PA`
-afin de viser `~+11..+13 dBm` sous `25 mW PAR`). Les fonctions disponibles
+afin de viser `~+11..+13 dBm` sous `25 mW PAR`) et comptabilise le temps
+d’antenne de façon persistante sur une heure continue pour respecter le rapport
+cyclique réglementaire de `0,1 %` (`3,6 s/h`), tout en préservant une réserve
+de `1,2 s/h` hors salves de commandes de zone. Les fonctions disponibles
 dépendent du mode choisi et des données effectivement reçues de l'installation.
 
 ---

@@ -128,26 +128,30 @@ int16_t FrisquetRadio::sendAsk(
 
     byte payload[sizeof(trame)];
     memcpy(payload, &trame, sizeof(payload));
-    
-    interruptReceive = true;
+
+    bool touchedRadio = false;
     uint8_t attempts = retry;
     int16_t err;
     do {
+        if ((err = _lastTxError = preflightTx(sizeof(payload))) != RADIOLIB_ERR_NONE) break;
         delay(30);
-        logRadio(false, (byte*)payload, sizeof(payload));
-        err = this->transmit((byte*)&payload, sizeof(payload));
-        if(err != RADIOLIB_ERR_NONE) {
-            continue;
-        }
-
-        err = this->receiveExpected(idDestinataire, idExpediteur, idAssociation, idMessage, idReception|0x80, FrisquetRadio::MessageType::READ, donneesReception, length, retry);
-        if(err == RADIOLIB_ERR_NONE || err == RADIOLIB_ERR_ADDRESS_NOT_FOUND) {
+        if (!transmitWindowOpen(100)) {
+            err = _lastTxError = RADIOLIB_ERR_TX_TIMEOUT;
             break;
         }
+        interruptReceive = true;
+        logRadio(false, (byte*)payload, sizeof(payload));
+        err = _lastTxError = this->transmit((byte*)&payload, sizeof(payload));
+        if (nonRetriableTxError(err)) break;
+        touchedRadio = true;
+        if(err != RADIOLIB_ERR_NONE) continue;
+
+        err = this->receiveExpected(idDestinataire, idExpediteur, idAssociation, idMessage, idReception|0x80, FrisquetRadio::MessageType::READ, donneesReception, length, retry);
+        if(err == RADIOLIB_ERR_NONE || err == RADIOLIB_ERR_ADDRESS_NOT_FOUND) break;
     } while (--attempts > 0 && transmitWindowOpen(100));
 
     interruptReceive = false;
-    startReceive();
+    if (touchedRadio) startReceive();
     return err;
 }
 
@@ -190,27 +194,30 @@ int16_t FrisquetRadio::sendInit(
     memcpy(payload, &trame, sizeof(trame));
     memcpy(&payload[sizeof(trame)], donneesEnvoi, longueurDonnees);
 
-    interruptReceive = true;
+    bool touchedRadio = false;
     uint8_t retry = 0;
     int16_t err;
-
     do {
-        logRadio(false, (byte*)payload, sizeof(payload));
-        err = this->transmit(payload, sizeof(payload));
-        if(err != RADIOLIB_ERR_NONE) {
-            continue;
-        }
-        
-        err = this->receiveExpected(idDestinataire, idExpediteur, idAssociation, idMessage, idReception|0x80,
-            FrisquetRadio::MessageType::INIT, donneesReception, length, singleAttempt ? 1 : 5);
-        if(err == RADIOLIB_ERR_NONE) {
+        if ((err = _lastTxError = preflightTx(sizeof(payload))) != RADIOLIB_ERR_NONE) break;
+        if (!transmitWindowOpen(100)) {
+            err = _lastTxError = RADIOLIB_ERR_TX_TIMEOUT;
             break;
         }
+        interruptReceive = true;
+        logRadio(false, (byte*)payload, sizeof(payload));
+        err = _lastTxError = this->transmit(payload, sizeof(payload));
+        if (nonRetriableTxError(err)) break;
+        touchedRadio = true;
+        if(err != RADIOLIB_ERR_NONE) continue;
+
+        err = this->receiveExpected(idDestinataire, idExpediteur, idAssociation, idMessage, idReception|0x80,
+            FrisquetRadio::MessageType::INIT, donneesReception, length, singleAttempt ? 1 : 5);
+        if(err == RADIOLIB_ERR_NONE) break;
         delay(30);
     } while (!singleAttempt && retry++ < 5 && transmitWindowOpen(100));
 
     interruptReceive = false;
-    startReceive();
+    if (touchedRadio) startReceive();
     return err;
 }
 
@@ -240,24 +247,28 @@ int16_t FrisquetRadio::sendAnswer(
     writeBuffer.putBytes((byte*)&header, sizeof(header));
     writeBuffer.putUInt8(longueurDonnees);
     writeBuffer.putBytes(donneesEnvoi, longueurDonnees);
-
-    interruptReceive = true;
+    bool touchedRadio = false, sentOk = false;
     uint8_t retry = 0;
     int16_t err;
     do {
+        if ((err = _lastTxError = preflightTx(writeBuffer.getLength())) != RADIOLIB_ERR_NONE) break;
         delay(30);
-        logRadio(false, (byte*)payload, writeBuffer.getLength());
-        err = this->transmit(payload, writeBuffer.getLength());
+        interruptReceive = true;
+        err = _lastTxError = this->transmit(payload, writeBuffer.getLength());
+        if (nonRetriableTxError(err)) break;
+        touchedRadio = true;
         if(err != RADIOLIB_ERR_NONE) {
+            logRadio(false, (byte*)payload, writeBuffer.getLength());
             delay(10);
             continue;
         }
-        
+        sentOk = true;
         break;
     } while (retry++ < 5);
 
     interruptReceive = false;
-    startReceive();
+    if (touchedRadio) startReceive();
+    if (sentOk) logRadio(false, (byte*)payload, writeBuffer.getLength());
     return err;
 }
 
@@ -489,6 +500,7 @@ bool FrisquetRadio::beginRead(uint8_t owner, const RadioTrameHeader& request,
     _read.retry = retry;
     _read.sendsRemaining = retry;
     _read.receivesRemaining = 0;
+    _read.transmitted = false;
     _read.length = 0;
     _read.deadline = millis() + 30U;
     _read.phase = ReadPhase::Guard;
@@ -534,16 +546,30 @@ void FrisquetRadio::pollRead() {
     if (_read.phase == ReadPhase::Guard) {
         if (!expired) return;
         --_read.sendsRemaining;
-        logRadio(false, (byte*)&_read.request, sizeof(_read.request));
-        const int16_t result = transmit((byte*)&_read.request, sizeof(_read.request));
+        const int16_t preflight = preflightTx(sizeof(_read.request));
+        int16_t result = preflight;
+        if (preflight == RADIOLIB_ERR_NONE) {
+            const uint32_t txBefore = recordedTransmissions();
+            result = transmit((byte*)&_read.request, sizeof(_read.request));
+            if (recordedTransmissions() != txBefore) _read.transmitted = true;
+        }
+        _lastTxError = result;
+        if (preflight != RADIOLIB_ERR_NONE || nonRetriableTxError(result)) {
+            _read.result = result;
+            _read.phase = ReadPhase::Ready;
+            interruptReceive = false;
+            return;
+        }
         if (result != RADIOLIB_ERR_NONE) {
+            logRadio(false, (byte*)&_read.request, sizeof(_read.request));
             retryRead(result);
             return;
         }
-        // Ne pas intercaler une boucle applicative entre fin TX et début RX :
-        // la chaudière peut répondre avant le prochain passage du manager.
+        // Ne pas intercaler une boucle applicative ni logRadio() entre fin TX et début RX :
+        // réarmer la réception avant toute journalisation.
         receivedFlag = false;
         const int16_t restart = startReceive();
+        logRadio(false, (byte*)&_read.request, sizeof(_read.request));
         if (restart != RADIOLIB_ERR_NONE) {
             finishRead(restart);
             return;

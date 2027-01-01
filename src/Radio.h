@@ -3,6 +3,7 @@
 #include <Board.h>
 #include <RadioLib.h>
 #include <math.h>
+#include "Logs.h"
 #include "RadioSettings.h"
 #include "RadioCrc.h"
 
@@ -10,14 +11,31 @@ class Radio {
 
     public:
         static constexpr uint8_t MAX_RX_PACKET_LENGTH = RadioCrc::MAX_PAYLOAD;
+        static constexpr int16_t ERR_DUTY_CYCLE = -32001;
         static constexpr int16_t ERR_TX_NOT_CONFIGURED = -32002;
         Radio();
         void init(float rxBandwidth = RadioSettings::DEFAULT_RX_BANDWIDTH,
                   bool lnaBypass = RadioSettings::DEFAULT_LNA_BYPASS);
 
-        int16_t preflightTransmit(size_t len) const {
+        // Utiliser millis() (quartz 40 MHz) pendant l'exécution pour éviter la dérive
+        // thermique de l'oscillateur RC lent de l'ESP32.
+        static uint32_t dutyClockMs() {
+            return static_cast<uint32_t>(millis());
+        }
+
+        int16_t preflightTransmit(size_t len, uint32_t reserveUs = 0) {
             if (len > MAX_RX_PACKET_LENGTH) return RADIOLIB_ERR_PACKET_TOO_LONG;
-            return _txConfigured ? RADIOLIB_ERR_NONE : ERR_TX_NOT_CONFIGURED;
+            if (!_txConfigured) return ERR_TX_NOT_CONFIGURED;
+            const uint32_t nowMs = dutyClockMs();
+            if (!_dutyCycle.canTransmit(len, nowMs, reserveUs)) {
+                if (_dutyCycle.shouldLogRefusal(nowMs)) {
+                    error("[RADIO] Émission refusée : quota horaire 0,1 %% atteint (%lu / %lu ms).",
+                          static_cast<unsigned long>((_dutyCycle.rollingAirtimeUs(nowMs) + 500UL) / 1000UL),
+                          static_cast<unsigned long>((RadioSettings::MAX_HOURLY_AIRTIME_US - reserveUs) / 1000UL));
+                }
+                return ERR_DUTY_CYCLE;
+            }
+            return RADIOLIB_ERR_NONE;
         }
 
         int16_t startReceive() { return _radio.startReceive(); }
@@ -28,6 +46,7 @@ class Radio {
         bool hasValidReception() const { return _hasValidReception; }
         uint32_t lastValidReceptionMs() const { return _lastValidReceptionMs; }
         uint32_t lastActivityMs() const { return _lastActivityMs; }
+        uint32_t recordedTransmissions() const { return _dutyCycle.recordedCount(); }
         int16_t transmit(byte data[], size_t len);
         // Capture brute synchronisée sur le préambule, NetworkID compris : sans
         // connaître le réseau. setNetworkID() puis startReceive() rétablissent l'écoute.
@@ -70,4 +89,5 @@ class Radio {
         bool _txConfigured = false;
         uint32_t _lastValidReceptionMs = 0;
         uint32_t _lastActivityMs = 0;
+        RadioSettings::DutyCycleTracker _dutyCycle;
 };

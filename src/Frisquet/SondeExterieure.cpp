@@ -74,6 +74,7 @@ bool SondeExterieure::envoyerTemperatureExterieure() {
         );
 
         if(err != RADIOLIB_ERR_NONE || length < sizeof(donnees)) {
+            if (FrisquetRadio::nonRetriableTxError(err)) break;
             delay(100);
             continue;
         }

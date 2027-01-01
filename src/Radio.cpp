@@ -1,5 +1,12 @@
 #include "Radio.h"
 #include "Logs.h"
+#if defined(ESP_PLATFORM)
+#include <esp_attr.h>
+#include <esp_system.h>
+namespace RadioSettings {
+RTC_NOINIT_ATTR DutyCycleState g_persistentDutyCycleState;
+}
+#endif
 
 #if defined(RADIO_SX1276)
 int16_t Radio::PacketRadio::startReceive() {
@@ -204,7 +211,13 @@ int16_t Radio::transmit(byte data[], size_t len) {
     result = _radio.variablePacketLengthMode(MAX_RX_PACKET_LENGTH);
     if (result != RADIOLIB_ERR_NONE) return result;
     result = _radio.transmit(data, len);
-    _lastActivityMs = millis();
+    // Comptabiliser toute tentative susceptible d'avoir activé l'émetteur
+    // (RadioLib peut retourner RADIOLIB_ERR_TX_TIMEOUT après le départ TX).
+    if (result != RADIOLIB_ERR_PACKET_TOO_LONG && result != RADIOLIB_ERR_WRONG_MODEM) {
+        const uint32_t nowMs = dutyClockMs();
+        _lastActivityMs = nowMs;
+        _dutyCycle.record(len, nowMs);
+    }
     return result;
 }
 
@@ -323,6 +336,16 @@ Radio::Radio() : _radio(new Module(RADIO_NSS, RADIO_IRQ, RADIO_RST, RADIO_GPIO))
 void Radio::init(float rxBandwidth, bool lnaBypass) {
     (void)lnaBypass;
     _txConfigured = false;
+    static bool s_bootInitialized = false;
+#if defined(ESP_PLATFORM)
+    const bool powerOnReset = esp_reset_reason() == ESP_RST_POWERON;
+#else
+    const bool powerOnReset = false;
+#endif
+    const bool coldBoot = !s_bootInitialized && powerOnReset;
+    const bool restart = !s_bootInitialized && !powerOnReset;
+    s_bootInitialized = true;
+    _dutyCycle.restore(coldBoot, dutyClockMs(), restart);
 #if defined(RADIO_SX1276)
     SPI.begin(RADIO_SCK, RADIO_MISO, RADIO_MOSI, RADIO_NSS);
 #endif

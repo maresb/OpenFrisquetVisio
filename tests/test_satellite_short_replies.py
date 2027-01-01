@@ -67,6 +67,7 @@ struct Radio {
     std::vector<byte> reply;
     byte header[6] = {};
     unsigned transmits = 0;
+    int16_t preflightTransmit(size_t, uint32_t = 0) { return 0; }
     int transmit(byte* data, size_t n) {
         assert(n >= 6); ++transmits;
         memcpy(header, data, 6);

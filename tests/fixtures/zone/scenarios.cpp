@@ -46,6 +46,8 @@ struct Banc {
         courtierDisponible = true;
         sujetRefuse.clear();
         delaiPublicationMqttMs = 0;
+        rearmsRx = 0;
+        RadioSettings::DutyCycleTracker::resetForColdBoot();
         emissions.clear();
         emissionsMs.clear();
         reception.clear();
@@ -2051,6 +2053,144 @@ void verifierModeInconnuAccuse() {
     }
 }
 
+void verifierReserveEtRefusQuota() {
+    Banc banc;
+    preparerConnect(banc);
+    assert(banc.z1.appliquerConsigne(21));
+    const uint32_t debuts1[] = {119350U, 260350U, 400350U, 544350U, 712350U};
+    for (uint32_t debut : debuts1) {
+        for (uint32_t t = debut; t <= debut + 26000U; t += 100U) avancer(banc, t);
+    }
+    assert(emissions.size() == 75 && banc.z1.nonConfirmee());
+
+    // Une 2e commande non confirmée dans la même heure plafonne ses salves à 2,4 s/h (104 trames de 63 o),
+    // sans réarmer RX lors des refus, pour préserver 1,2 s/h aux lectures et accusés A154.
+    assert(banc.z1.reessayer());
+    const uint32_t debuts2[] = {856350U, 1000350U, 1144350U, 1312350U, 1456350U};
+    unsigned rearmsPendantPlafond = 0;
+    for (uint32_t debut : debuts2) {
+        for (uint32_t t = debut; t <= debut + 26000U; t += 100U) {
+            const size_t avantTx = emissions.size();
+            const unsigned avantRearm = rearmsRx;
+            avancer(banc, t);
+            if (emissions.size() == avantTx) rearmsPendantPlafond += (rearmsRx - avantRearm);
+        }
+    }
+    assert(emissions.size() == 104 && rearmsPendantPlafond == 0);
+
+    // Malgré le plafond atteint par les salves de zone, l'accusé d'une écriture chaudière A154 passe grâce à la réserve.
+    auto ecriture = ecritureRelayee(banc.connect.getIdAssociation(), Zone::AUTO);
+    assert(banc.connect.onReceive(ecriture.data(), ecriture.size()));
+    assert(emissions.size() == 105 && emissions.back().size() == 55);
+
+    // Lorsque le plafond légal de 3,6 s/h est intégralement épuisé, un accusé A154 échoue immédiatement :
+    // 0 émission radio, 0 réarmement RX et 0 ms de blocage (contre 36 essais et 2 040 ms auparavant).
+    byte trameMax[63] = {};
+    while (banc.radio.transmit(trameMax, sizeof(trameMax)) == RADIOLIB_ERR_NONE) {}
+    const size_t txAvant = emissions.size();
+    const unsigned rearmsAvant = rearmsRx;
+    const uint32_t msAvant = tempsMs;
+    auto ecritureSousQuotaEpuise = ecritureRelayee(banc.connect.getIdAssociation(), Zone::CONFORT);
+    assert(!banc.connect.onReceive(ecritureSousQuotaEpuise.data(), ecritureSousQuotaEpuise.size()));
+    assert(emissions.size() == txAvant && rearmsRx == rearmsAvant && tempsMs == msAvant);
+
+    // Collecte initiale + lectures périodiques sans aucune réponse depuis le démarrage (~0,39 s/h
+    // grâce au repli à 1 essai dès l'échec initial de 0x7541, sans remise à zéro du compteur) :
+    // sur chaudière connue, une commande à la minute 47 (référence d'horloge périmée, 80 trames
+    // programmées alors que le trafic de démarrage pèse encore dans l'heure glissante) émet ses 80 trames.
+    Banc rxSourd;
+    preparerConnect(rxSourd);
+    rxSourd.config.boilerId(0x80);
+    for (uint32_t t = 0; t < 2820000U; t += 100U) {
+        avancer(rxSourd, t);
+        rxSourd.connect.pollReads();
+        rxSourd.connect.loop();
+    }
+    const size_t lecturesSansReponse = emissions.size();
+    assert(lecturesSansReponse > 0 && lecturesSansReponse <= 130);
+    assert(!RadioSchedule::hasFineWakeReference(tempsMs));
+    assert(rxSourd.z1.appliquerConsigne(23));
+    size_t tramesZone = 0;
+    for (uint32_t t = 2820000U; t <= 3660000U; t += 100U) {
+        const size_t n = emissions.size();
+        avancer(rxSourd, t);
+        rxSourd.connect.pollReads();
+        rxSourd.connect.loop();
+        for (size_t i = n; i < emissions.size(); ++i) {
+            if (emissions[i].size() == 63) ++tramesZone;
+        }
+    }
+    assert(tramesZone == 80U);
+
+    // Redémarrage logiciel avec le budget horaire intégralement épuisé, suivi d'un statut Z1
+    // passif (0xA029) entendu à t = 10 s alors que le quota est encore saturé : le réessai
+    // refusé localement par ERR_DUTY_CYCLE ne consomme pas la relance unique, de sorte que
+    // 0x7541..0x7BA8 sont bien lus dès l'expiration des tranches 61 minutes plus tard.
+    {
+        Banc redemarrageQuota;
+        redemarrageQuota.config.useConnect(true);
+        redemarrageQuota.config.boilerId(0x84);
+        redemarrageQuota.connect.setIdAssociation(0xAC);
+        initialiser(redemarrageQuota.z1, Zone::CONNECT);
+        redemarrageQuota.chaudiere.begin();
+        RadioSettings::DutyCycleTracker sat;
+        for (uint32_t i = 0; i < 156U; ++i) sat.record(63, i * 10U);
+        sat.restore(false, 0, true);
+        redemarrageQuota.origine = tempsMs = 0;
+        for (uint32_t t = 0; t <= 5000U; t += 50U) {
+            tempsMs = t;
+            redemarrageQuota.connect.pollReads();
+            redemarrageQuota.connect.loop();
+        }
+        assert(emissions.empty() && timeStatus() == timeNotSet);
+        tempsMs = 10000U;
+        Trame reqZ1 = statut(ID_ZONE_1);
+        reqZ1[0] = 0x84;
+        observer(redemarrageQuota, reqZ1);
+        Trame repZ1(49, 0);
+        repZ1[0] = ID_ZONE_1; repZ1[1] = 0x84; repZ1[2] = reqZ1[2]; repZ1[3] = reqZ1[3];
+        repZ1[4] = 0x81; repZ1[5] = 0x17; repZ1[6] = 42;
+        const byte dateZ1[6] = {0x26, 0x10, 0x25, 0x00, 0x00, 0x10};
+        std::memcpy(repZ1.data() + 11, dateZ1, 6);
+        tempsMs = 10060U;
+        observer(redemarrageQuota, repZ1);
+        assert(timeStatus() != timeNotSet);
+        redemarrageQuota.origine = tempsMs;
+        for (uint32_t d = 0; d <= 5000U; d += 50U) {
+            avancer(redemarrageQuota, d);
+            redemarrageQuota.connect.pollReads();
+            redemarrageQuota.connect.loop();
+        }
+        assert(emissions.empty());
+        unsigned trames7541 = 0, trames7B70 = 0;
+        size_t traite = 0;
+        for (uint32_t d = 5050U; d <= 3900000U; d += 50U) {
+            avancer(redemarrageQuota, d);
+            redemarrageQuota.connect.pollReads();
+            redemarrageQuota.connect.loop();
+            while (traite < emissions.size()) {
+                const auto& tx = emissions[traite++];
+                if (tx.size() == 10 && tx[0] == 0x84 && tx[1] == 0x7E && tx[5] == 3) {
+                    const uint16_t adr = (tx[6] << 8) | tx[7];
+                    const unsigned octets = 2U * ((tx[8] << 8) | tx[9]);
+                    if (adr == 0x7541) ++trames7541;
+                    if (adr == 0x7B70) ++trames7B70;
+                    reception.assign(7 + octets, 0);
+                    reception[0] = tx[1]; reception[1] = tx[0]; reception[2] = tx[2];
+                    reception[3] = tx[3]; reception[4] = 0x81; reception[5] = 3; reception[6] = octets;
+                    if (adr == 0x7541) { reception[7] = 0x36; reception[8] = 2; reception[10] = 0x11; }
+                    if (adr == 0xA02B && octets >= 6) {
+                        const byte bcd[6] = {0x26, 0x10, 0x25, 0x01, 0x05, 0x00};
+                        std::memcpy(reception.data() + 7, bcd, 6);
+                    }
+                    FrisquetRadio::receivedFlag = true;
+                }
+            }
+        }
+        assert(trames7541 == 1U && trames7B70 >= 1U);
+    }
+}
+
 int main(int argc, char** argv) {
     verifierStatutChaudiereConnect();
     verifierProfilPac();
@@ -2087,4 +2227,5 @@ int main(int argc, char** argv) {
     verifierRepriseConsommation();
     verifierStatistiquesConsommation();
     verifierPilotagePhysiqueEtPortail();
+    verifierReserveEtRefusQuota();
 }

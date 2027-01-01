@@ -56,6 +56,7 @@ bool FrisquetDevice::associer(NetworkID& networkId, uint8_t& idAssociation) {
             uint8_t confirmations = 0;
             for(uint8_t i = 0; i < 10; i++) {
                 err = radio().transmit((byte*)&confirmPayload, sizeof(confirmPayload));
+                if (FrisquetRadio::nonRetriableTxError(err)) break;
                 if (err != RADIOLIB_ERR_NONE) {
                     continue;
                 }
@@ -114,6 +115,7 @@ bool FrisquetDevice::recupererDate() {
         const uint8_t message = incrementIdMessage();
         const int16_t err = radio().sendAsk(getId(), candidate, getIdAssociation(), message,
             0x01, 0xA02B, 0x0003, (byte*)&donnees, length, 2);
+        if (FrisquetRadio::nonRetriableTxError(err)) break;
 
         if (err != RADIOLIB_ERR_NONE || length != sizeof(donnees) || donnees.longueur != 6
             || donnees.header.idExpediteur != candidate || donnees.header.idDestinataire != getId()

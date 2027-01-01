@@ -161,6 +161,12 @@
 
 ### Changements
 
+- Rapport cyclique d'émission à `868,96 MHz` (`868,7–869,2 MHz`) : suivi
+  persistant du temps d'émission sur 61 tranches d'une minute cadencées par
+  `millis()` (`<= 3,6 s` sur toute heure continue, `0,1 %`), réserve de
+  `1,2 s/h` préservée hors salves de commandes de zone, réduction des réessais
+  de lecture face à une machine silencieuse, et propagation immédiate des refus
+  sans interrompre l'écoute active.
 - Puissance d'émission radio à `868,96 MHz` (`868,7–869,2 MHz`) : configuration
   explicite de la puissance TX (`+10 dBm` sans PA externe sur V3, V4 standard
   `USE_NONE_PA` et LilyGo ; `0 dBm` devant le FEM KCT8103L de la Heltec V4.3 ou

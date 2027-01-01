@@ -506,6 +506,19 @@ int main() {
     tick(absent, clockMs + 10);
     assert(absent._radio.sent.size() == 20 && absent.boiler.publishes == 0);
     assert(absent.boiler.statusKnown && absent.boiler.boilerStatus == 0x29);
+    assert(absent._connect._boilerReadSilent);
+    // Tant que la machine ne répond pas, les collectes suivantes passent à 1 essai par registre
+    // (2 trames pour Information + Status au lieu de 20), puis reviennent à la normale dès réponse.
+    seconds = 360;
+    tick(absent, 360000);
+    for (unsigned i = 1; absent._connect._readKind != Kind::None && i < 2000; ++i)
+        tick(absent, 360000 + i * 10);
+    assert(absent._radio.sent.size() == 22 && absent._connect._boilerReadSilent);
+    seconds = 480;
+    tick(absent, 480000);
+    tick(absent, 480030);
+    answer(absent, 480040);
+    assert(!absent._connect._boilerReadSilent);
 
     // Une suspension abandonne le résultat périmé ; la collecte initiale reprend
     // après libération, y compris si la version n'avait pas encore été décodée.
@@ -905,6 +918,107 @@ int main() {
             if (pacOnline) infoFirstPac._radio.packets.push_back(reply(infoFirstPac._radio));
         }
         assert(infoFirstPac._connect._boilerFirmware.extendedHeatPumpBlocks() && infoFirstPac._connect.canSendModeECS());
+
+        // Redémarrage logiciel avec quota 0,1 % temporairement saturé, puis libération graduelle :
+        // une première tranche expirée ne laisse passer que 0xA02B (Date) avant que 0x7541 (Firmware)
+        // ne soit à nouveau refusé par ERR_DUTY_CYCLE ; dès que le quota suivant se libère, la
+        // lecture périodique suivante doit encore pouvoir relancer 0x7541..0x7BA8.
+        FrisquetManager quotaBootPac;
+        quotaBootPac._cfg.boiler = 0x84;
+        quotaBootPac._cfg.known = true;
+        quotaBootPac._radio.txResult = R::ERR_DUTY_CYCLE;
+        clockState = timeNotSet;
+        seconds = 0;
+        size_t quotaSeen = 0;
+        unsigned allowedReads = 0;
+        for (uint32_t t = 0; t <= 240000; t += 10) {
+            if (t == 40000) allowedReads = 1; // 1 seule trame libre (consommée par 0xA02B Date)
+            if (t == 120000) allowedReads = 100; // nouvelles tranches expirées
+            quotaBootPac._radio.txResult = allowedReads > 0 ? 0 : R::ERR_DUTY_CYCLE;
+            seconds = t / 1000;
+            tick(quotaBootPac, t);
+            if (quotaBootPac._radio.sent.size() == quotaSeen) continue;
+            quotaSeen = quotaBootPac._radio.sent.size();
+            if (allowedReads == 0) continue;
+            --allowedReads;
+            auto p = reply(quotaBootPac._radio);
+            if (address(quotaBootPac._radio) == 0xa02b)
+                memcpy(p.data.data() + 7, "\x26\x11\x19\x09\x50\x13", 6);
+            quotaBootPac._radio.packets.push_back(p);
+        }
+        assert(quotaBootPac._connect._boilerFirmware.extendedHeatPumpBlocks() && quotaBootPac._connect.canSendModeECS());
+
+        // Quota partiel sur un appareil répondant à tout sauf 0x7541 : si >= 1 trame 0x7541 est
+        // déjà partie sur l'air avant qu'un réessai interne ne rencontre ERR_DUTY_CYCLE, la
+        // séquence compte bien comme un essai sur l'air (plafond strict de 2 séquences par démarrage).
+        FrisquetManager partialFirmwareQuota;
+        partialFirmwareQuota._cfg.boiler = 0x84;
+        partialFirmwareQuota._cfg.known = true;
+        clockState = timeNotSet;
+        seconds = 0;
+        size_t partialSeen = 0;
+        unsigned fwGroups = 0, fwFrames = 0;
+        byte lastFwMsg = 0;
+        bool erreurApresTx = false;
+        for (uint32_t t = 0; t <= 1800000; t += 10) {
+            seconds = t / 1000;
+            tick(partialFirmwareQuota, t);
+            if (partialFirmwareQuota._radio.sent.size() == partialSeen) continue;
+            partialSeen = partialFirmwareQuota._radio.sent.size();
+            const uint16_t a = address(partialFirmwareQuota._radio);
+            const byte msg = partialFirmwareQuota._radio.sent.back()[3];
+            if (a == 0x7541) {
+                if (!fwFrames || msg != lastFwMsg) {
+                    ++fwGroups;
+                    lastFwMsg = msg;
+                    // La 1re trame de chaque séquence a débité le quota.
+                    if (fwGroups == 2) {
+                        assert(partialFirmwareQuota._radio.txResult == -705);
+                        assert(!partialFirmwareQuota._radio.postTxFailure);
+                        erreurApresTx = true;
+                    }
+                    partialFirmwareQuota._radio.txResult = R::ERR_DUTY_CYCLE;
+                } else {
+                    partialFirmwareQuota._radio.txResult = 0;
+                }
+                ++fwFrames;
+                continue;
+            }
+            partialFirmwareQuota._radio.txResult = 0;
+            auto p = reply(partialFirmwareQuota._radio);
+            if (a == 0xa02b) memcpy(p.data.data() + 7, "\x26\x11\x19\x09\x50\x13", 6);
+            // 0x7AA8 termine la collecte initiale PAC sans version connue.
+            // La lecture suivante (0x7541) échoue après émission, puis le quota refuse le nouvel essai.
+            if (a == 0x7aa8 && fwGroups == 1) {
+                partialFirmwareQuota._radio.txResult = -705;
+                partialFirmwareQuota._radio.postTxFailure = true;
+            }
+            partialFirmwareQuota._radio.packets.push_back(p);
+        }
+        assert(erreurApresTx && fwGroups == 2U);
+
+        // Cinq erreurs SPI avant émission (-705) pendant le démarrage (0 trame émise sur l'air)
+        // préservent l'éligibilité à la découverte firmware dès que le bus radio répond à nouveau.
+        FrisquetManager spiStartupFail;
+        spiStartupFail._cfg.boiler = 0x84;
+        spiStartupFail._cfg.known = true;
+        spiStartupFail._radio.txResult = -705;
+        clockState = timeNotSet;
+        seconds = 0;
+        size_t spiSeen = 0;
+        for (uint32_t t = 0; t <= 120000; t += 10) {
+            if (t == 200) spiStartupFail._radio.txResult = 0;
+            seconds = t / 1000;
+            tick(spiStartupFail, t);
+            if (spiStartupFail._radio.sent.size() == spiSeen) continue;
+            spiSeen = spiStartupFail._radio.sent.size();
+            if (t < 200) continue;
+            auto p = reply(spiStartupFail._radio);
+            if (address(spiStartupFail._radio) == 0xa02b)
+                memcpy(p.data.data() + 7, "\x26\x11\x19\x09\x50\x13", 6);
+            spiStartupFail._radio.packets.push_back(p);
+        }
+        assert(spiStartupFail._connect._boilerFirmware.extendedHeatPumpBlocks() && spiStartupFail._connect.canSendModeECS());
     }
 
     puts("OK : démarrage et planification Connect, progression des services pendant les attentes, "
