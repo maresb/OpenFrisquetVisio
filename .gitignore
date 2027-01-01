@@ -39,6 +39,7 @@ tests/*
 !tests/test_heat_pump_portal.py
 
 !tests/test_sx1276_radio.py
+!tests/test_radio_compliance.py
 
 !tests/portal-theme.test.mjs
 !tests/commande-zone.test.mjs

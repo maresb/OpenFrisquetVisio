@@ -154,6 +154,13 @@
 
 ### Changements
 
+- Puissance d'émission radio à `868,96 MHz` (`868,7–869,2 MHz`) : configuration
+  explicite de la puissance TX (`+10 dBm` sans PA externe sur V3, V4 standard
+  `USE_NONE_PA` et LilyGo ; `0 dBm` devant le FEM KCT8103L de la Heltec V4.3 ou
+  `USE_GC1109_PA`, dont le gain net avec atténuateur d'entrée est d'environ
+  `11–13 dB`, visant `~+13 dBm` sous `25 mW PAR`, soit une baisse d'environ
+  `10 dB` sur V4.3 par rapport au réglage par défaut précédent) et blocage de
+  l'émission si la configuration TX échoue.
 - Après un mot de passe OTA refusé, les mises à jour réseau sont ignorées pendant
   30 s : chaque essai faux bloquait le portail, MQTT et la radio environ une seconde
   ([#90](https://github.com/FreedomNX/OpenFrisio/pull/90)).
