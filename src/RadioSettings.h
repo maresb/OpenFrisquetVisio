@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 
 namespace RadioSettings {
 #if defined(BOARD_TTGO_LORA32)
@@ -20,6 +21,21 @@ static constexpr float RX_BANDWIDTHS[] = {
 
 #endif
 constexpr bool DEFAULT_LNA_BYPASS = true;
+
+inline constexpr bool hasExternalPa() {
+#if defined(WIFI_LORA_32_V4) && (defined(USE_KCT8103L_PA) || defined(USE_GC1109_PA))
+    return true;
+#else
+    return false;
+#endif
+}
+
+// Sous-bande 868,7–869,2 MHz (868,96 MHz, ERC/REC 70-03 h1.5 / EN 300 220-2, <= 25 mW PAR) :
+// 0 dBm devant le FEM de la Heltec V4.3 (USE_KCT8103L_PA) ou USE_GC1109_PA (gain net ~11–13 dB
+// atténuateur d'entrée compris selon Meshtastic), +10 dBm sans PA externe (V3, V4 USE_NONE_PA, LilyGo).
+inline constexpr int8_t defaultTxPowerDbm() {
+    return hasExternalPa() ? 0 : 10;
+}
 
 inline bool validRxBandwidth(float value) {
     for (float allowed : RX_BANDWIDTHS) {
