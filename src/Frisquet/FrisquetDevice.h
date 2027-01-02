@@ -6,6 +6,7 @@
 #include "../MQTT/MqttManager.h"
 #include "../Config.h"
 #include "BoilerIdentity.h"
+#include "RadioSchedule.h"
 
 #include <TimeLib.h>
 
@@ -23,7 +24,20 @@ class FrisquetDevice {
         }
 
         Date& getDate() { return _date; }
-        void setDate(Date& date){ _date = date; setTime(_date.heure, _date.minute, _date.seconde, _date.jour, _date.mois, _date.annee); }
+        void setDate(Date& date) {
+            const uint32_t maintenant = millis();
+            _date = date;
+            setTime(_date.heure, _date.minute, _date.seconde, _date.jour, _date.mois, _date.annee);
+            int32_t ecartMs = 0;
+            uint32_t ecouleMs = 0;
+            if (!RadioSchedule::recordClockSync(static_cast<uint32_t>(::now()), maintenant, ecartMs, ecouleMs)) return;
+            if (ecartMs <= -1500 || ecartMs >= 1500)
+                info("[HORLOGE] Synchronisation %s : écart %+ld ms après %lu s (date à la seconde).",
+                     getConfig().nomAppareil(), long(ecartMs), static_cast<unsigned long>(ecouleMs / 1000UL));
+            else if (ecouleMs >= 540000UL)
+                debug("[HORLOGE] Synchronisation %s : écart %+ld ms après %lu s (arrondi à la seconde inclus).",
+                      getConfig().nomAppareil(), long(ecartMs), static_cast<unsigned long>(ecouleMs / 1000UL));
+        }
         // Date BCD reçue d'une trame (YY MM DD hh mm ss) : l'horloge n'est réglée
         // que si elle est valide, comme pour la lecture explicite de recupererDate().
         bool setDateRecue(const byte* bcd) {

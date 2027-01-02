@@ -1,5 +1,6 @@
 #include "Connect.h"
 #include "../Buffer.h"
+#include <cstdio>
 #include <cstring>
 #include <cmath>
 
@@ -46,8 +47,8 @@ bool Connect::envoyerZone(Zone& zone) {
     }
     if(envoi.tentative != zone.tentative()) {
         envoi.tentative = zone.tentative();
+        envoi.essai = 0;
         envoi.relaye = false;
-        memset(envoi.messagesFenetre, 0, sizeof(envoi.messagesFenetre));
     }
     if(envoi.relaye) return false;
     if(!std::isfinite(d.confort) || !std::isfinite(d.reduit) || !std::isfinite(d.horsGel) || d.mode == Zone::INCONNU
@@ -81,6 +82,7 @@ bool Connect::envoyerZone(Zone& zone) {
     trame.contenu = zone.blocDemande();
     // Le gestionnaire traite l'accusé comme tout autre paquet reçu. La radio
     // reste disponible pour les autres échanges pendant toute l'attente.
+    const uint32_t instantTx = millis();
     FrisquetRadio::interruptReceive = true;
     const auto resultat = radio().transmit(reinterpret_cast<byte*>(&trame), sizeof(trame));
     FrisquetRadio::receivedFlag = false;
@@ -97,12 +99,12 @@ bool Connect::envoyerZone(Zone& zone) {
         info("[CONNECT] Envoi de la zone %d effectué, en attente de confirmation.", zone.getNumeroZone());
     envoi.etat = EtatEnvoi::Emis;
     logRadio(false, reinterpret_cast<const byte*>(&trame), sizeof(trame));
-    envoi.messagesFenetre[message / 8] |= 1U << (message % 8);
     envoi.messages[message / 8] |= 1U << (message % 8);
+    envoi.traces[envoi.indexTrace++ % Envoi::NB_TRACES] = {instantTx, message, envoi.tentative, ++envoi.essai};
     return true;
 }
 
-bool Connect::recevoirConfirmation(const FrisquetRadio::RadioTrameHeader& h, const byte* donnees, size_t taille) {
+bool Connect::recevoirConfirmation(const FrisquetRadio::RadioTrameHeader& h, const byte* donnees, size_t taille, uint32_t receptionMillis) {
     if(h.type != FrisquetRadio::INIT || h.idExpediteur != getConfig().boilerId() || h.idDestinataire != getId()
         || h.idAssociation != getIdAssociation() || taille != 49 || donnees[0] != 48) return false;
     const byte id = h.idReception & 0x7f;
@@ -115,6 +117,7 @@ bool Connect::recevoirConfirmation(const FrisquetRadio::RadioTrameHeader& h, con
         || !zone.reconnaitreReglages(donnees + 1, taille - 1)) return false;
     info("[CONNECT] Zone %d : commande confirmée par la %s.", zone.getNumeroZone(),
          getConfig().nomAppareil());
+    journaliserConfirmationZone(zone, receptionMillis, &h.idMessage);
     return true;
 }
 
@@ -755,6 +758,7 @@ bool Connect::handlePassiveReadResponse(uint16_t adresseMemoire, const byte* buf
 }
 
 bool Connect::onReceive(byte* donnees, size_t length) {
+    const uint32_t receptionMillis = millis();
     ReadBuffer readBuffer(donnees, length);
 
     FrisquetRadio::RadioTrameHeader header;
@@ -811,7 +815,7 @@ bool Connect::onReceive(byte* donnees, size_t length) {
     }
 
     if(header.type == FrisquetRadio::MessageType::INIT) {
-        if(header.isAck()) return recevoirConfirmation(header, donnees + sizeof(header), length - sizeof(header));
+        if(header.isAck()) return recevoirConfirmation(header, donnees + sizeof(header), length - sizeof(header), receptionMillis);
         FrisquetRadio::RadioTrameInit requete;
         if(readBuffer.remainingLength() < sizeof(requete)) { return false; }
         readBuffer.getBytes((byte*)&requete, sizeof(requete));
@@ -854,6 +858,7 @@ bool Connect::onReceive(byte* donnees, size_t length) {
                 } else {
                     info("[CONNECT] Zone %d : commande confirmée par la relecture A154 de la %s.", zone.getNumeroZone(),
                          getConfig().nomAppareil());
+                    journaliserConfirmationZone(zone, receptionMillis);
                 }
             }
 
@@ -1199,19 +1204,53 @@ void Connect::observerSatellite(const byte* donnees, size_t taille) {
         // accompagnée d’une lecture d’un seul mot (A033 sur un ancien satellite Z1).
         const bool unMot = requete.tailleMemoireLecture.toUInt16() == 1;
         if((blocZones || unMot) && requete.adresseMemoireEcriture.toUInt16() == consigne && requete.tailleMemoireEcriture.toUInt16() == 4
-            && requete.longueurDonneesEcriture == 8) zone.observerStatut(h.idAssociation);
+            && requete.longueurDonneesEcriture == 8) zone.observerStatut(millis(), h.idAssociation);
         return;
     }
-    // L’accusé satellite → chaudière arrête les émissions de cette fenêtre.
+    // L’accusé satellite → chaudière arrête les émissions de cette fenêtre,
+    // même avant le premier échange périodique si l'idMessage et les 48 octets concordent.
     // L’accusé final chaudière → Connect est traité par recevoirConfirmation().
     if(h.idReception != (getId() | 0x80) || !zone.correspondAssociationSatellite(h.idAssociation) || !zone.enAttente()
         || taille != sizeof(h) + 1 + sizeof(Zone::BlocZone) || contenu[0] != sizeof(Zone::BlocZone)) return;
     auto& envoi = _envois[zone.getNumeroZone() - 1];
     if(envoi.revision != zone.revisionCommande() || envoi.tentative != zone.tentative()
-        || envoi.generationRadio != _generationEcoute) return;
-    if(!(envoi.messagesFenetre[h.idMessage / 8] & (1U << (h.idMessage % 8)))) return;
+        || envoi.generationRadio != _generationEcoute || !envoi.chercherTrace(h.idMessage, true)) return;
     const auto attendu = zone.blocDemande();
-    if(memcmp(contenu + 1, &attendu, sizeof(attendu)) == 0) envoi.relaye = true;
+    if(memcmp(contenu + 1, &attendu, sizeof(attendu)) == 0) {
+        zone.apprendreAssociationSatellite(h.idAssociation);
+        envoi.relaye = true;
+        if(!envoi.idSatelliteAck) {
+            envoi.idSatelliteAck = h.idExpediteur;
+            envoi.associationAck = h.idAssociation;
+            envoi.messageAckSatellite = h.idMessage;
+        }
+    }
+}
+
+void Connect::journaliserConfirmationZone(Zone& zone, uint32_t ackMillis, const byte* idMessage) {
+    auto& envoi = _envois[zone.getNumeroZone() - 1];
+    if (envoi.revision != zone.revisionCommande() || envoi.journalise) return;
+    envoi.journalise = true;
+    const byte* cible = idMessage ? idMessage : (envoi.idSatelliteAck ? &envoi.messageAckSatellite : nullptr);
+    const auto* trace = cible ? envoi.chercherTrace(*cible) : nullptr;
+    char essaiStr[12] = "inconnu", phase[16] = "inconnue", depuisStatut[16] = "inconnu",
+         delaiStr[16] = "inconnu", sat[20] = "non_entendu";
+    if (!zone.statutConnu()) snprintf(depuisStatut, sizeof(depuisStatut), "aucun");
+    if (trace) {
+        snprintf(essaiStr, sizeof(essaiStr), "%u", unsigned(trace->essai));
+        snprintf(delaiStr, sizeof(delaiStr), "%lu", static_cast<unsigned long>(ackMillis - trace->ms));
+        if (timeStatus() != timeNotSet) {
+            const uint32_t p = RadioSchedule::clockPhaseMsAt(trace->ms, ackMillis);
+            snprintf(phase, sizeof(phase), "%02u:%02u.%03u",
+                     unsigned(p / 60000UL), unsigned((p / 1000UL) % 60UL), unsigned(p % 1000UL));
+        }
+        if (zone.statutConnu())
+            snprintf(depuisStatut, sizeof(depuisStatut), "%ld", long(int32_t(trace->ms - zone.dernierStatutMillis())));
+    }
+    if (envoi.idSatelliteAck) snprintf(sat, sizeof(sat), "0x%02X/0x%02X", envoi.idSatelliteAck, envoi.associationAck);
+    info("[CONNECT] Zone %d mesure confirmation : fenetre=%u/%u essai=%s phase=%s depuis_statut_ms=%s delai_ack_ms=%s sat=%s.",
+         zone.getNumeroZone(), unsigned(trace ? trace->fenetre : zone.tentative()), unsigned(Zone::MAX_FENETRES),
+         essaiStr, phase, depuisStatut, delaiStr, sat);
 }
 
 void Connect::envoiZones() {

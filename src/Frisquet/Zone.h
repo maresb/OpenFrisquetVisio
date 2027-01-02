@@ -117,9 +117,19 @@ class Zone {
         enum class Objet : uint8_t { Aucun, Consigne, Confort, Reduit, HorsGel, Boost, Mode, Programme };
         enum class Livraison : uint8_t { Repos, Attente, Confirmee, Echec };
         static constexpr uint8_t MAX_FENETRES = 5;
-        void observerStatut(byte association) { _associationSatellite = association; _statutConnu = true; }
-        void oublierStatut() { _statutConnu = false; }
-        bool correspondAssociationSatellite(byte association) const { return _statutConnu && _associationSatellite == association; }
+        void observerStatut(uint32_t receptionMillis, byte association) {
+            _associationSatellite = association;
+            _statutMillis = receptionMillis;
+            _statutConnu = true;
+        }
+        void observerStatut(byte association) { observerStatut(millis(), association); }
+        void apprendreAssociationSatellite(byte association) { _associationSatellite = association; }
+        void oublierStatut() { _statutConnu = false; _associationSatellite = 0xFF; }
+        bool statutConnu() const { return _statutConnu; }
+        uint32_t dernierStatutMillis() const { return _statutMillis; }
+        bool correspondAssociationSatellite(byte association) const {
+            return _associationSatellite == 0xFF || _associationSatellite == association;
+        }
         uint8_t tentative() const { return _tentative; }
         uint32_t ouvertureCommande() const { return _ouverture; }
         uint64_t ordreCommande() const { return _ordreCommande; }
@@ -178,7 +188,8 @@ class Zone {
         uint8_t _tentative = 0;
         bool _fenetrePlanifiee = false;
         bool _statutConnu = false;
-        byte _associationSatellite = 0;
+        byte _associationSatellite = 0xFF;
+        uint32_t _statutMillis = 0;
         uint32_t _ouverture = 0, _debutPeriode = 0;
         uint32_t _revisionCommande = 0, _dernierSuivi = 0;
         uint64_t _ordreCommande = 0;

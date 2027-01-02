@@ -102,16 +102,27 @@ class Connect : public FrisquetDevice {
         bool radioReserveePourSatellite() const;
         void verifierContexteEcoute();
         uint32_t _generationEcoute = 0;
-        bool recevoirConfirmation(const FrisquetRadio::RadioTrameHeader& entete, const byte* donnees, size_t taille);
+        bool recevoirConfirmation(const FrisquetRadio::RadioTrameHeader& entete, const byte* donnees, size_t taille, uint32_t receptionMillis);
         enum class EtatEnvoi : uint8_t { Initial, Incomplet, ProgrammeInconnu, ErreurRadio, Emis };
         struct Envoi {
+            static constexpr uint8_t NB_TRACES = 50;
+            struct Trace { uint32_t ms; byte id, fenetre, essai; };
             EtatEnvoi etat = EtatEnvoi::Initial;
             uint32_t revision = 0, generationRadio = 0;
             byte messages[32] = {};
-            byte messagesFenetre[32] = {};
-            byte tentative = 0;
-            bool relaye = false;
+            byte tentative = 0, essai = 0, idSatelliteAck = 0, associationAck = 0, messageAckSatellite = 0;
+            uint16_t indexTrace = 0;
+            bool relaye = false, journalise = false;
+            Trace traces[NB_TRACES] = {};
+            const Trace* chercherTrace(byte idMsg, bool fenetreCourante = false) const {
+                for (uint16_t i = 0; i < NB_TRACES && i < indexTrace; ++i) {
+                    const auto& t = traces[(indexTrace - 1U - i) % NB_TRACES];
+                    if (t.id == idMsg && (!fenetreCourante || t.fenetre == tentative)) return &t;
+                }
+                return nullptr;
+            }
         } _envois[3];
+        void journaliserConfirmationZone(Zone& zone, uint32_t ackMillis, const byte* idMessage = nullptr);
         Zone* _zoneDuReveil = nullptr;
         uint32_t _reveilReserve = 0, _revisionDuReveil = 0;
         bool _aDejaEmis = false;

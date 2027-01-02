@@ -98,6 +98,11 @@
 
 ### Corrections
 
+- Commandes de zone du Connect actif : journalisation en une ligne de chaque
+  commande confirmée (phase sur l'horloge synchronisée, délai en ms depuis le
+  statut du satellite, délai d'accusé et satellite ayant répondu) et arrêt
+  immédiat de la salve dès un accusé satellite `0xFE` valide même avant le
+  premier échange périodique.
 - Avant un redémarrage volontaire (enregistrement des paramètres, redémarrage
   depuis le portail ou mise à jour OTA), le module publie « offline » puis ferme
   sa session MQTT. Si le broker reçoit la déconnexion, il annule la dernière
