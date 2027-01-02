@@ -1446,6 +1446,11 @@ void Portal::handleSendRadio() {
   // transmit() a effacé les IRQ TX. Réactiver le callback AVANT de réarmer RX
   // pour que la première vraie réponse ne soit pas ignorée.
   FrisquetRadio::interruptReceive = false;
+  if (FrisquetRadio::nonRetriableTxError(txResult)) {
+    _srv.send(500, "application/json; charset=utf-8",
+              "{\"ok\":false,\"err\":\"Échec envoi radio\",\"code\":" + String(txResult) + "}");
+    return;
+  }
   const int16_t rxResult = radio.startReceive();
 
   // Journaliser après réarmement pour ne pas retarder la reprise de l'écoute.

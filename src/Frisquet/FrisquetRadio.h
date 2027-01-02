@@ -7,6 +7,17 @@ class FrisquetRadio : public Radio {
     public: 
     static constexpr uint8_t RX_BUFFER_SIZE = 6;
     static constexpr uint32_t RX_PACKET_TTL_MS = 1000;
+    static constexpr int16_t ERR_PACKET_TOO_LONG = -4;
+    static constexpr int16_t ERR_DUTY_CYCLE = -32001;
+    static constexpr int16_t ERR_TX_NOT_CONFIGURED = -32002;
+    static constexpr bool nonRetriableTxError(int16_t err) {
+        return err == ERR_DUTY_CYCLE || err == ERR_TX_NOT_CONFIGURED || err == ERR_PACKET_TOO_LONG;
+    }
+    int16_t preflightTx(size_t len, uint32_t reserveUs = 0) {
+        return Radio::preflightTransmit(len, reserveUs);
+    }
+    int16_t lastTxError() const { return _lastTxError; }
+    bool lastReadTransmitted() const { return _read.transmitted; }
 
     // Limiter toutes les tentatives d'un échange au créneau satellite.
     class TransmitWindow {
@@ -205,6 +216,7 @@ class FrisquetRadio : public Radio {
         } request;
         RadioTrameHeader expected;
         uint8_t retry = 0, sendsRemaining = 0, receivesRemaining = 0;
+        bool transmitted = false;
         uint32_t deadline = 0;
         int16_t result = RADIOLIB_ERR_NONE;
         size_t length = 0;
@@ -230,4 +242,5 @@ class FrisquetRadio : public Radio {
     // RX_TIMEOUT : autre trame.
     int16_t selectPacket(const byte* data, size_t length, const RadioTrameHeader& expected);
     BufferedPacket _rxBuffer[RX_BUFFER_SIZE];
+    int16_t _lastTxError = RADIOLIB_ERR_NONE;
 };

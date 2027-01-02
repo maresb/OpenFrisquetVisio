@@ -265,6 +265,29 @@ int main() {
     assert(take(wrap) == 0);
     R zero;
     assert(!zero.beginRead(1, request(), fword(), fword(), 0) && !zero.busy());
+
+    // startReceive() doit réarmer l'écoute AVANT logRadio(false, ...) pour ne jamais manquer
+    // une réponse arrivant 5 ms après l'émission pendant une journalisation lente de 10 ms.
+    {
+        R fastReply;
+        clockMs = 0;
+        begin(fastReply);
+        onLogRadio = [&](bool rx) {
+            if (!rx) {
+                assert(fastReply.armed); // RX déjà réarmé au moment de journaliser TX !
+                clockMs += 5;
+                if (fastReply.armed) fastReply.packets.push_back(reply());
+                clockMs += 5;
+            }
+        };
+        clockMs = 30;
+        fastReply.pollRead();
+        onLogRadio = nullptr;
+        assert(clockMs == 40 && fastReply.sent.size() == 1);
+        poll(fastReply, 40);
+        assert(fastReply.readReady(0x7e) && take(fastReply) == 0);
+    }
+
     puts("OK : lectures coopératives, délais et nouvelles tentatives, épuisement des 25 "
          "tentatives, CRC, réponses tronquées, inattendues ou tardives, expiration, erreurs TX/RX, "
          "réservation, suspension, annulation et débordement du compteur");

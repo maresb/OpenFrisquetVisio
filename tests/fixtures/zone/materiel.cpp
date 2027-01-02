@@ -29,18 +29,22 @@ String sujetRefuse;
 uint32_t delaiPublicationMqttMs = 0;
 std::map<String, Preferences::Espace> Preferences::memoire;
 unsigned Preferences::ecritures = 0;
+unsigned rearmsRx = 0;
 std::vector<std::vector<byte>> emissions;
 std::vector<uint32_t> emissionsMs;
 std::vector<byte> reception;
 std::vector<String> journal;
-Radio::Radio() = default;
+Radio::Radio() { _txConfigured = true; }
 int16_t Radio::transmit(byte* trame, size_t taille) {
+    const int16_t preflight = preflightTransmit(taille);
+    if (preflight != RADIOLIB_ERR_NONE) return preflight;
     emissions.emplace_back(trame, trame + taille);
     emissionsMs.push_back(tempsMs);
+    _dutyCycle.record(taille, dutyClockMs());
     return RADIOLIB_ERR_NONE;
 }
 bool Radio::hasReceivedPacket() { return !reception.empty(); }
-int16_t Radio::PacketRadio::startReceive() { return RADIOLIB_ERR_NONE; }
+int16_t Radio::PacketRadio::startReceive() { ++rearmsRx; return RADIOLIB_ERR_NONE; }
 int16_t Radio::PacketRadio::receive(byte* data, size_t taille, RadioLibTime_t) {
     return reception.empty() ? RADIOLIB_ERR_RX_TIMEOUT : readData(data, taille);
 }

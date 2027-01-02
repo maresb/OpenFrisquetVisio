@@ -118,11 +118,12 @@ void Satellite::loop() {
         if (recupererTemperatureCDC()) {
             _lastRecuperationTemperatureCDC = now;
             _chaudiere.publishMqtt();
+            delay(100);
         } else {
             _lastRecuperationTemperatureCDC = now <= 60000 ? 1 : now - 60000;
             error("[SATELLITE Z%d] Échec de la récupération de la température CDC.", getNumeroZone());
+            if (!FrisquetRadio::nonRetriableTxError(radio().lastTxError())) delay(100);
         }
-        delay(100);
     }
 
     // Une fenêtre par cycle. Un échec peut être réessayé dans cette fenêtre,
@@ -146,7 +147,8 @@ void Satellite::loop() {
 
     if (firstLoop) {
         const bool heureConnue = timeStatus() != timeNotSet;
-        if (initialiserEchange() || !heureConnue) _consigneWindowActive = false;
+        if (initialiserEchange() || !heureConnue || FrisquetRadio::nonRetriableTxError(radio().lastTxError()))
+            _consigneWindowActive = false;
         return;
     }
 
@@ -156,6 +158,8 @@ void Satellite::loop() {
             _consigneWindowActive = false;
             publishMqtt();
             _zone.publishMqtt();
+        } else if (FrisquetRadio::nonRetriableTxError(radio().lastTxError())) {
+            _consigneWindowActive = false;
         }
     } else {
         info("[SATELLITE Z%d] Envoi de la consigne.", getNumeroZone());
@@ -165,6 +169,10 @@ void Satellite::loop() {
             incrementIdMessage(3);
             _zone.publishMqtt();
             publishMqtt();
+        } else if (FrisquetRadio::nonRetriableTxError(radio().lastTxError())) {
+            _consigneWindowActive = false;
+            error("[SATELLITE Z%d] Échec de l'envoi : émission refusée (code %d), report au prochain créneau.",
+                  getNumeroZone(), radio().lastTxError());
         } else {
             error("[SATELLITE Z%d] Échec de l'envoi : réessai dans le créneau disponible.", getNumeroZone());
         }
@@ -231,6 +239,7 @@ bool Satellite::recupererInfosChaudiere(bool initialisation) {
         );
         
         if(err != RADIOLIB_ERR_NONE || !reponseComplete(&donneesZones, length, sizeof(donneesZones))) {
+            if (FrisquetRadio::nonRetriableTxError(err)) break;
             delay(30);
             continue;
         }
@@ -275,6 +284,7 @@ bool Satellite::recupererTemperatureCDC() {
 
         if(err != RADIOLIB_ERR_NONE
             || !reponseComplete(&donneesTemperatureCDC, length, sizeof(donneesTemperatureCDC))) {
+            if (FrisquetRadio::nonRetriableTxError(err)) break;
             delay(30);
             continue;
         }
@@ -445,6 +455,7 @@ bool Satellite::envoyerConsigne() {
         );
         
         if(err != RADIOLIB_ERR_NONE || !reponseComplete(&donneesZones, length, sizeof(donneesZones))) {
+            if (FrisquetRadio::nonRetriableTxError(err)) break;
             delay(30);
             continue;
         }

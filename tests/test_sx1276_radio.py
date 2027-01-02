@@ -31,6 +31,7 @@ code = r'''
 #include <math.h>
 #include <stdio.h>
 #include "RadioCrc.h"
+#include "RadioSettings.h"
 using RadioLibTime_t=uint32_t;
 using byte=uint8_t;
 #define RADIO_SX1276
@@ -44,7 +45,9 @@ using byte=uint8_t;
 ''' + constants + r'''
 static uint32_t clockMs=0;
 uint32_t millis(){return clockMs;}
+uint32_t rtcClockMs(){return clockMs;}
 struct { void addLogf(const char*,const char*,...){} } logs;
+void error(const char*,...){}
 void logRadioCrcData(const byte*,size_t,const char*){}
 struct Hal {
     uint32_t ticks=0;bool reply=true;
@@ -87,6 +90,7 @@ class SX1276 {public:
 };
 class Radio {public:
     static constexpr size_t MAX_RX_PACKET_LENGTH=RadioCrc::MAX_PAYLOAD;
+    static constexpr int16_t ERR_DUTY_CYCLE=-32001;
     static constexpr int16_t ERR_TX_NOT_CONFIGURED=-32002;
     struct PacketRadio:public SX1276 {
         uint16_t lastRxIrq=0;size_t lastRxLength=0;uint8_t lastRxOffset=0;
@@ -99,9 +103,12 @@ class Radio {public:
     uint32_t _lastActivityMs=0, _lastValidReceptionMs=0;
     bool _hasValidReception=false, _txConfigured=true;
     float _lastPacketRSSI=0;
-    int16_t preflightTransmit(size_t len)const{
+    RadioSettings::DutyCycleTracker _dutyCycle;
+    static uint32_t dutyClockMs(){return clockMs;}
+    int16_t preflightTransmit(size_t len,uint32_t reserveUs=0){
         if(len>MAX_RX_PACKET_LENGTH)return RADIOLIB_ERR_PACKET_TOO_LONG;
-        return _txConfigured?RADIOLIB_ERR_NONE:ERR_TX_NOT_CONFIGURED;
+        if(!_txConfigured)return ERR_TX_NOT_CONFIGURED;
+        return _dutyCycle.canTransmit(len,dutyClockMs(),reserveUs)?RADIOLIB_ERR_NONE:ERR_DUTY_CYCLE;
     }
     int16_t finishReceive(int16_t,const char*,const uint8_t*,size_t);
     bool hasReceivedPacket();

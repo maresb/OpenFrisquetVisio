@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <vector>
 using byte = uint8_t;
 using std::isnan;
@@ -20,7 +21,9 @@ uint32_t millis() {
 void delay(uint32_t);
 void info(const char *, ...) {
 }
-void logRadio(bool, const byte *, size_t, float = 0) {
+std::function<void(bool)> onLogRadio;
+void logRadio(bool rx, const byte *, size_t, float = 0) {
+    if (onLogRadio) onLogRadio(rx);
 }
 struct NetworkID {
     byte bytes[4];
@@ -32,6 +35,15 @@ struct Radio {
     };
     std::deque<Packet> packets;
     uint32_t lastActivityMs() const { return 0; }
+    uint32_t _mockRecordedTx = 0;
+    bool postTxFailure = false;
+    template <typename Self = Radio>
+    static auto dutyRecorded(const Self &s, int) -> decltype(s._dutyCycle.recordedCount()) {
+        return s._dutyCycle.recordedCount();
+    }
+    template <typename Self = Radio>
+    static uint32_t dutyRecorded(const Self &, long) { return 0; }
+    uint32_t recordedTransmissions() const { return _mockRecordedTx + dutyRecorded(*this, 0); }
     size_t lastLength = 0;
     unsigned reads = 0, rearms = 0, syncChanges = 0;
     std::vector<std::vector<byte>> sent;
@@ -74,9 +86,14 @@ struct Radio {
     size_t getPacketLength() { return lastLength; }
     float getLastPacketRSSI() { return -55; }
     void setSyncWord(byte *, size_t) { ++syncChanges; }
+    int16_t preflightTransmit(size_t, uint32_t = 0) { return 0; }
     int16_t transmit(byte *data, size_t n) {
         sent.emplace_back(data, data + n);
         armed = false;
+        if (txResult == 0 || txResult == RADIOLIB_ERR_TX_TIMEOUT || postTxFailure) {
+            ++_mockRecordedTx;
+            postTxFailure = false;
+        }
         return txResult;
     }
     int16_t receive(byte *, size_t) {

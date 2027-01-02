@@ -83,13 +83,28 @@ bool Connect::envoyerZone(Zone& zone) {
     trame.contenu = zone.blocDemande();
     // Le gestionnaire traite l'accusé comme tout autre paquet reçu. La radio
     // reste disponible pour les autres échanges pendant toute l'attente.
+    // Préserver 1,2 s/h de budget réglementaire pour les lectures périodiques, les accusés
+    // d'écriture A154, les satellites virtuels et la sonde extérieure.
+    const int16_t preflight = radio().preflightTx(sizeof(trame), RadioSettings::ZONE_BURST_RESERVE_US);
+    if (preflight != RADIOLIB_ERR_NONE) {
+        if (envoi.etat != EtatEnvoi::ErreurRadio)
+            error("[CONNECT] Émission de la zone %d suspendue (budget ou radio non prêt, code %d).",
+                  zone.getNumeroZone(), preflight);
+        envoi.etat = EtatEnvoi::ErreurRadio;
+        _aDejaEmis = true;
+        _lastEnvoiZone = millis();
+        return true;
+    }
     const uint32_t instantTx = millis();
     _aDejaEmis = true;
     _lastEnvoiZone = instantTx;
     FrisquetRadio::interruptReceive = true;
     const auto resultat = radio().transmit(reinterpret_cast<byte*>(&trame), sizeof(trame));
-    FrisquetRadio::receivedFlag = false;
-    const auto reception = radio().startReceive();
+    int16_t reception = RADIOLIB_ERR_NONE;
+    if (!FrisquetRadio::nonRetriableTxError(resultat)) {
+        FrisquetRadio::receivedFlag = false;
+        reception = radio().startReceive();
+    }
     FrisquetRadio::interruptReceive = false;
     if(reception != RADIOLIB_ERR_NONE) error("[CONNECT] Réarmement de la réception impossible (code %d).", reception);
     if(resultat != RADIOLIB_ERR_NONE) {
@@ -122,6 +137,7 @@ bool Connect::recevoirConfirmation(const FrisquetRadio::RadioTrameHeader& h, con
         || !zone.reconnaitreReglages(donnees + 1, taille - 1)) return false;
     info("[CONNECT] Zone %d : commande confirmée par la %s.", zone.getNumeroZone(),
          getConfig().nomAppareil());
+    _boilerReadSilent = false;
     journaliserConfirmationZone(zone, receptionMillis, &h.idMessage);
     return true;
 }
@@ -508,6 +524,7 @@ bool Connect::envoyerModeECS() {
         );
 
         if(err != RADIOLIB_ERR_NONE) {
+            if (FrisquetRadio::nonRetriableTxError(err)) break;
             delay(100);
             continue;
         }
@@ -889,6 +906,7 @@ bool Connect::onReceive(byte* donnees, size_t length) {
                     sizeof(donneesZone)
                 );
                 if(err != RADIOLIB_ERR_NONE) {
+                    if (FrisquetRadio::nonRetriableTxError(err)) break;
                     delay(100);
                     continue;
                 }
@@ -990,6 +1008,7 @@ void Connect::startReads(ReadKind first, ReadKind last) {
     _lastRead = last;
     _readKind = first;
     _readAttempts = 0;
+    _readCollectionHadReply = false;
     _readAssociation = getIdAssociation();
     _readBoiler = getConfig().boilerId();
     _readGeneration = radio().operationGeneration();
@@ -1068,7 +1087,9 @@ void Connect::pollReads() {
         request.idAssociation = getIdAssociation();
         request.idMessage = incrementIdMessage();
         request.idReception = 1;
-        if (radio().beginRead(getId(), request, address, words, _readKind == ReadKind::Date ? 2 : 5)) {
+        const bool reduite = _boilerReadSilent && _readKind != ReadKind::Firmware && _readKind != ReadKind::Date;
+        const uint8_t innerTries = reduite ? 1 : (_readKind == ReadKind::Date ? 2 : 5);
+        if (radio().beginRead(getId(), request, address, words, innerTries)) {
             if (_readKind == ReadKind::Information && !_readAttempts) {
                 // Protéger seulement les commandes reçues pendant cette lecture,
                 // sans figer les observations ultérieures si leur envoi échoue.
@@ -1112,7 +1133,9 @@ void Connect::pollReads() {
     // conserver le repli de découverte 0x80 ↔ 0x84 tant que l'appareil ou l'heure manque.
     const bool reessayerDate = _readKind == ReadKind::Date
         && (!getConfig().boilerIdKnown() || timeStatus() == timeNotSet);
-    if (!success && _readKind != ReadKind::Firmware && (_readKind != ReadKind::Date || reessayerDate) && _readAttempts < 2) {
+    const uint8_t maxOuterAttempts = (_boilerReadSilent && _readKind != ReadKind::Firmware && _readKind != ReadKind::Date) ? 1 : 2;
+    if (!success && !FrisquetRadio::nonRetriableTxError(result) && _readKind != ReadKind::Firmware
+        && (_readKind != ReadKind::Date || reessayerDate) && _readAttempts < maxOuterAttempts) {
         _readDeadline = millis() + (_readKind == ReadKind::Ecs ? 10U : 100U);
         return;
     }
@@ -1125,6 +1148,8 @@ void Connect::completeRead(bool success, int16_t result) {
     if (initial && _readKind == ReadKind::Firmware && getConfig().heatPump()
         && !_boilerFirmware.extendedHeatPumpBlocks()) _lastRead = ReadKind::PacZone;
     if (success) {
+        _readCollectionHadReply = true;
+        _boilerReadSilent = false;
         switch (_readKind) {
             case ReadKind::Information:
                 _lastRecuperationTemperatures = millis();
@@ -1155,8 +1180,14 @@ void Connect::completeRead(bool success, int16_t result) {
         switch (_readKind) {
             case ReadKind::Firmware:
                 if (initial) {
-                    if (result == RADIOLIB_ERR_NONE || result == RADIOLIB_ERR_ADDRESS_NOT_FOUND) _essaisFirmwareAir = 2;
-                    else if (++_essaisFirmwareAir < 2) _relanceFirmware = true;
+                    if (!radio().lastReadTransmitted()) {
+                        _relanceFirmware = true;
+                    } else {
+                        if (result == RADIOLIB_ERR_RX_TIMEOUT) _boilerReadSilent = true;
+                        if (result == RADIOLIB_ERR_NONE || result == RADIOLIB_ERR_ADDRESS_NOT_FOUND)
+                            _essaisFirmwareAir = 2;
+                        else if (++_essaisFirmwareAir < 2) _relanceFirmware = true;
+                    }
                 }
                 error("[CONNECT] Version %s indisponible ou invalide (code=%d)%s.",
                       getConfig().nomAppareil(), result,
@@ -1222,6 +1253,13 @@ void Connect::completeRead(bool success, int16_t result) {
             _lastLecturePac = millis();
             _pacCompletSchedule.due(600, 300);
         }
+        if (_lastRead != ReadKind::Date && !_readCollectionHadReply
+            && !FrisquetRadio::nonRetriableTxError(result)) {
+            // Ménager le plafond horaire si la machine ne répond plus (ou si seule notre
+            // réception échoue) : passer les collectes suivantes à 1 essai sans doublon
+            // externe (~0,39 s/h au lieu de 2,43 s/h) afin de laisser la place aux commandes.
+            _boilerReadSilent = true;
+        }
     }
 }
 
@@ -1255,6 +1293,7 @@ void Connect::observerSatellite(const byte* donnees, size_t taille) {
             && h.idMessage == _lectureStatut.message && millis() - _lectureStatut.ms <= 500UL) {
             _lectureStatut.zone = 0;
             if (setDateRecue(donnees + 11)) {
+                _boilerReadSilent = false;
                 confirmerIdentiteChaudiere(h.idExpediteur);
                 planifierRelanceInitiale();
                 _zone1.actualiserLivraison();

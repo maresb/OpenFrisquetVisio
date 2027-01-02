@@ -48,11 +48,14 @@ struct NetworkID {byte bytes[4];};
 #include "Frisquet/RadioSchedule.h"
 struct Radio {
     bool success=true;
+    int txError=0;
     unsigned rearms=0;
     std::vector<uint32_t> sent;
     std::vector<std::vector<byte>> frames;
     byte reply[7]={};
+    int16_t preflightTransmit(size_t,uint32_t=0){return txError;}
     int transmit(byte* data,size_t n){
+        if(txError)return txError;
         assert(n>=6);sent.push_back(tick);frames.emplace_back(data,data+n);
         memcpy(reply,data,6);reply[0]=data[1];reply[1]=data[0];reply[4]|=0x80;
         delay(12);return 0;
@@ -128,7 +131,7 @@ struct Satellite {
     }
     bool envoyerConsigne(){++consignes;return exchange(true);}
     unsigned cdc=0;
-    bool recupererTemperatureCDC(){++cdc;return true;}
+    bool recupererTemperatureCDC(){++cdc;return exchange(false);}
     void loop();
     RadioSchedule _consigneSchedule;
 ''' + satellite_fields + '\n};\n' + '\n'.join(extract('src/Frisquet/Satellite.cpp', signature) for signature in (
@@ -343,6 +346,35 @@ int main(){
     }
     tick=0;Satellite physical(1);physical._modeVirtuel=false;physical.loop();
     assert(physical.radioMock.sent.empty());
+
+    // Quota exhaustion (ERR_DUTY_CYCLE = -32001) closes the periodic window immediately:
+    // 1 attempt instead of 100 failed attempts across 100 ticks in 1 simulated second.
+    {
+        tick=14000;
+        Satellite quota(1);
+        quota._initialReadPending=false;
+        quota.radioMock.txError=FrisquetRadio::ERR_DUTY_CYCLE;
+        for(unsigned step=0;step<100;++step){
+            quota.loop();
+            tick+=10;
+        }
+        assert(quota.consignes==1 && !quota._consigneWindowActive && quota.radioMock.sent.empty());
+        // Recovers cleanly in the next 10-minute cycle once quota is available again.
+        quota.radioMock.txError=0;
+        tick=614000;
+        quota.loop();
+        assert(quota.consignes==2 && quota._zone.confirmations==1);
+
+        // Standalone virtual Z1 CDC read at :03:00 returns immediately (0 ms blocking delay) on quota refusal.
+        tick=180000;
+        Satellite cdcQuota(1);
+        cdcQuota.cfg.connect=false;
+        cdcQuota._initialReadPending=false;
+        cdcQuota.radioMock.txError=FrisquetRadio::ERR_DUTY_CYCLE;
+        cdcQuota.loop();
+        assert(cdcQuota.cdc==1 && tick==180000);
+    }
+
     synced=false;tick=30000;assert(RadioSchedule::clockSeconds()==30);
     puts("OK: Z1 00:14, Z2 00:36, Z3 01:12; slots, retries, deadlines, startup, incomplete data, wrap and clock jumps");
 }

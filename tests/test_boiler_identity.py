@@ -57,6 +57,7 @@ struct Config {
 ''' + config_methods + r'''
 };
 struct FrisquetRadio {
+    static constexpr bool nonRetriableTxError(int16_t e){return e==-32001||e==-32002||e==-4;}
     bool busy(){return false;}
 ''' + radio_types + r'''
     uint8_t responding=0x80;

@@ -89,6 +89,7 @@ struct Radio {
 struct FrisquetRadio : Radio {
     // Déclarations extraites de FrisquetRadio.h par le lanceur Python.
     #include "radio_types.inc"
+    static constexpr bool nonRetriableTxError(int16_t e) { return e == -32001 || e == -32002 || e == -4; }
 
     bool occupied = false;
     bool busy() const { return occupied; }
