@@ -2,8 +2,11 @@
 #include <cstdint>
 uint32_t millis() { return 1000; }
 void delay(unsigned) { assert(false); }
+constexpr int timeNotSet = 0;
+int timeStatus() { return 1; }
 struct RadioSchedule {
     static bool quietWindow(uint32_t) { return true; }
+    static bool clockNeedsSync(uint32_t) { return false; }
     static uint32_t clockSeconds() { return 0; }
     bool due(unsigned, unsigned) { return false; }
 };
@@ -36,16 +39,20 @@ struct Connect {
     BoilerFirmware _boilerFirmware;
     bool _legacyEcsFrameBitsKnown = false;
     bool canSendModeECS();
-    bool _initialReadPending = false;
+    uint8_t _initialReadBoiler = 0, _essaisFirmwareAir = 0;
+    bool _initialReadPending = false, _relanceFirmware = false;
     uint32_t _lastRecuperationTemperatures = 0, _lastRecuperationConsommation = 0,
-             _lastRecuperationModeECS = 0, _lastEnvoiZone = 0;
+             _lastRecuperationModeECS = 0, _lastEnvoiZone = 0, _lastTentativeHorloge = 0;
+    bool _echecRepriseHorloge = false;
     RadioSchedule _temperatureSchedules[3], _consommationSchedule, _ecsSchedule, _pacCompletSchedule;
     static constexpr uint32_t heureLectureEcs = 450;
+    static constexpr uint32_t intervalleRepriseHorlogeMs = 60000;
+    static constexpr uint32_t intervalleRepriseHorlogeEchecMs = 300000;
     bool radioReserveePourSatellite() const { return false; }
     uint32_t _lastLecturePac = 0;
     Zone _zone1, _zone2, _zone3;
     enum class ReadKind { Firmware, Information, Status, Consumption, Annual, PreviousAnnual, Ecs,
-                          PacEtat, PacZone, PacCompteurs, PacReglages, None };
+                          PacEtat, PacZone, PacCompteurs, PacReglages, Date, None };
     ReadKind _readKind = ReadKind::None;
     void startReads(ReadKind, ReadKind) { assert(false); }
     void envoiZones() { assert(false); }

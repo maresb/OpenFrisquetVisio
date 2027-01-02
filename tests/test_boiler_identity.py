@@ -62,6 +62,7 @@ struct FrisquetRadio {
     uint8_t responding=0x80;
     int result=0,mutate=-1;
     bool shortDate=false,badPassive=false;
+    std::vector<byte> passiveReply;
     std::vector<byte> asked;
     std::deque<std::vector<byte>> packets;
     std::vector<std::vector<byte>> sent;
@@ -87,6 +88,12 @@ struct FrisquetRadio {
     int receiveExpected(byte from,byte to,byte assoc,byte message,byte reception,byte type,
                         byte* out,size_t& n,uint8_t,bool,bool){
         ++passiveWaits;expectedSender=from;
+        if(!passiveReply.empty()){
+            std::vector<byte> r=passiveReply;
+            r[0]=to;r[1]=from;r[3]=message;r[4]=reception;r[5]=type;
+            if(!badPassive)r[2]=assoc;
+            memcpy(out,r.data(),r.size());n=r.size();return result;
+        }
         byte response[]={to,from,assoc,message,reception,type,4,0x19,0x02,0,0x11};
         if(badPassive)response[2]^=1;
         memcpy(out,response,sizeof(response));n=sizeof(response);return result;
@@ -114,7 +121,9 @@ struct Connect:FrisquetDevice {
     Connect(FrisquetRadio& r,Config& c):FrisquetDevice{r,c}{}
     unsigned handled=0,deviceSaves=0;
     void saveConfig(){++deviceSaves;}
-    bool handlePassiveReadResponse(uint16_t address,const byte*,size_t){assert(address==0x7541);++handled;return true;}
+    bool handlePassiveReadResponse(uint16_t address,const byte*,size_t){
+        assert(address==0x7541 || address==0xA02B);++handled;return true;
+    }
     bool onReceive(byte*,size_t);
 };
 struct FrisquetManager {
@@ -201,6 +210,22 @@ int main(){
         assert(!c.onReceive(request,sizeof(request)) && cfg.boilerId()==id && cfg.saves==1);
         radio.badPassive=false;radio.result=-7;
         assert(!c.onReceive(request,sizeof(request)) && cfg.boilerId()==id);
+        // Une réponse passive A02B mal dimensionnée (8 o pour 3 mots) ou à date BCD invalide
+        // ne doit ni modifier l'identité ni persister l'association en NVS.
+        radio.result=0;
+        const unsigned savesBefore=cfg.saves,devSavesBefore=c.deviceSaves;
+        const byte other=BoilerIdentity::alternate(id);
+        byte reqDate3[]={other,0x7E,77,43,1,3,0xA0,0x2B,0,3};
+        radio.passiveReply={0x7E,other,77,43,0x81,3,8,0x26,0x11,0x11,0x12,0x34,0x56,0,0};
+        assert(!c.onReceive(reqDate3,sizeof(reqDate3)) && cfg.boilerId()==id && c.association==55);
+        assert(cfg.saves==savesBefore && c.deviceSaves==devSavesBefore && c.handled==2);
+        radio.passiveReply={0x7E,other,77,44,0x81,3,6,0x25,0x02,0x29,0x12,0x34,0x56};
+        assert(!c.onReceive(reqDate3,sizeof(reqDate3)) && cfg.boilerId()==id && c.association==55);
+        assert(cfg.saves==savesBefore && c.deviceSaves==devSavesBefore && c.handled==2);
+        byte reqDate4[]={other,0x7E,77,45,1,3,0xA0,0x2B,0,4};
+        radio.passiveReply={0x7E,other,77,45,0x81,3,8,0x26,0x11,0x11,0x12,0x34,0x56,0,0};
+        assert(c.onReceive(reqDate4,sizeof(reqDate4)) && cfg.boilerId()==other && c.association==77);
+        assert(cfg.saves==savesBefore+1 && c.deviceSaves==devSavesBefore+1 && c.handled==3);
     }
     const byte leap[]={0x24,0x02,0x29,0x23,0x59,0x59};assert(BoilerIdentity::validDate(leap));
     const byte invalid[]={0x25,0x02,0x29,0x23,0x59,0x59};assert(!BoilerIdentity::validDate(invalid));

@@ -151,5 +151,19 @@ int main() {
     ecs[8] = 1;
     assert(!m.connect.applyEcs(ecs.data(), ecs.size()));
     assert(m.connect.getModeECS() == Chaudiere::MODE_ECS::ECO);
+
+    // Date chaudière : vérifier l'association (refuser 56 != 55), la taille exacte (refuser 8 o pour 6 o) et la validité BCD.
+    auto dateResp = response(13);
+    dateResp[2] = 55;
+    memcpy(dateResp.data() + 7, "\x26\x11\x19\x09\x50\x13", 6);
+    auto wrongAssoc = dateResp;
+    wrongAssoc[2] = 56;
+    assert(!m.connect.applyBoilerDate(wrongAssoc.data(), wrongAssoc.size()) && m.connect.datesRecues == 0);
+    auto eightByte = response(15);
+    eightByte[2] = 55;
+    memcpy(eightByte.data() + 7, "\x26\x11\x19\x09\x50\x13", 6);
+    assert(!m.connect.applyBoilerDate(eightByte.data(), eightByte.size()) && m.connect.datesRecues == 0);
+    assert(m.connect.applyBoilerDate(eightByte.data(), eightByte.size(), 8) && m.connect.datesRecues == 1);
+    assert(m.connect.applyBoilerDate(dateResp.data(), dateResp.size()) && m.connect.datesRecues == 2);
     puts("OK : décodage Connect, puissances, troncatures, longueurs déclarées et état préservé");
 }

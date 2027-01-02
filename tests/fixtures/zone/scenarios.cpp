@@ -45,6 +45,7 @@ struct Banc {
         nombrePublications.clear();
         courtierDisponible = true;
         sujetRefuse.clear();
+        delaiPublicationMqttMs = 0;
         emissions.clear();
         reception.clear();
         journal.clear();
@@ -1538,8 +1539,8 @@ void verifierAccuseIntermediaire() {
     assert(banc.connect.onReceive(accuse.data(), accuse.size()) && !banc.z1.enAttente());
     avancer(banc, 266000);
     assert(emissions.size() == 6 && banc.z1.getTemperatureConfort() == 21);
-    // Même sans statut préalable (_statutConnu == false), un accusé 0xFE valide coupe la salve
-    // et la confirmation journalise la mesure horodatée à l'arrivée du paquet.
+    // Même sans statut préalable (_statutConnu == false), un accusé 0xFE valide coupe la salve,
+    // la réponse A029 resynchronise l'horloge passivement, et la confirmation journalise la mesure.
     {
         Banc sansStatut;
         preparerConnect(sansStatut);
@@ -1561,7 +1562,6 @@ void verifierAccuseIntermediaire() {
         // Un délai MQTT de 150 ms pendant confirmerCommande() ne doit pas gonfler delai_ack_ms (855 ms, pas 1005 ms).
         delaiPublicationMqttMs = 150;
         assert(sansStatut.connect.onReceive(ackFinal.data(), ackFinal.size()));
-        delaiPublicationMqttMs = 0;
         bool mesureTrouvee = false;
         for (const auto& ligne : journal) {
             if (ligne.find("Zone 1 mesure confirmation : fenetre=1/5 essai=1") != std::string::npos
@@ -1595,6 +1595,30 @@ void verifierAccuseIntermediaire() {
             }
         }
         assert(inconnuTrouve);
+
+        // Resynchronisation passive sur une réponse chaudière A029 suivant la requête du satellite.
+        // Une réponse provenant de 0x84 à une requête adressée à 0x80 doit être rejetée.
+        heureConnue = false;
+        assert(!sansStatut.config.boilerIdKnown());
+        RadioSchedule::resetClockSync();
+        avancer(sansStatut, 612000);
+        Trame req = statut(ID_ZONE_1); // Adressée à 0x80
+        observer(sansStatut, req);
+        Trame repMauvaisId(49, 0);
+        repMauvaisId[0] = ID_ZONE_1; repMauvaisId[1] = 0x84; repMauvaisId[2] = req[2]; repMauvaisId[3] = req[3];
+        repMauvaisId[4] = 0x81; repMauvaisId[5] = 0x17; repMauvaisId[6] = 42;
+        const byte dateBcd[6] = {0x26, 0x10, 0x25, 0x00, 0x10, 0x12};
+        std::memcpy(repMauvaisId.data() + 11, dateBcd, 6);
+        avancer(sansStatut, 612040);
+        observer(sansStatut, repMauvaisId);
+        assert(!heureConnue && sansStatut.config.boilerId() == 0x80 && !sansStatut.config.boilerIdKnown());
+
+        Trame rep(49, 0);
+        rep[0] = ID_ZONE_1; rep[1] = 0x80; rep[2] = req[2]; rep[3] = req[3]; rep[4] = 0x81; rep[5] = 0x17; rep[6] = 42;
+        std::memcpy(rep.data() + 11, dateBcd, 6);
+        avancer(sansStatut, 612060);
+        observer(sansStatut, rep);
+        assert(heureConnue && sansStatut.config.boilerIdKnown() && sansStatut.config.boilerId() == 0x80);
     }
 }
 

@@ -275,6 +275,13 @@ bool Connect::applyBoilerStatus(const byte* data, size_t length) {
     return true;
 }
 
+bool Connect::applyBoilerDate(const byte* data, size_t length, uint8_t expectedBytes) {
+    const size_t prefix = sizeof(FrisquetRadio::RadioTrameHeader) + 1;
+    if (!data || expectedBytes < 6 || length != prefix + expectedBytes
+        || data[2] != getIdAssociation() || data[prefix - 1] != expectedBytes) return false;
+    return setDateRecue(data + prefix);
+}
+
 bool Connect::applyConsumption(const byte* data, size_t length) {
     struct {
         FrisquetRadio::RadioTrameHeader header;
@@ -703,21 +710,8 @@ bool Connect::handlePassiveReadResponse(uint16_t adresseMemoire, const byte* buf
 
     if(addrIsDate) {
         debug("[CONNECT] Réception de la date passive du Connect.");
-        struct {
-            FrisquetRadio::RadioTrameHeader header;
-            uint8_t longueurDonnees;
-            byte date[6] = {0};
-            byte i1 = 0;
-            byte i2 = 0;
-        } resp;
-
-        if (length < sizeof(resp)) {
-            return false;
-        }
-        memcpy(&resp, buff, sizeof(resp));
-
-        setDateRecue(resp.date);
-        return true;
+        const size_t prefix = sizeof(FrisquetRadio::RadioTrameHeader) + 1;
+        return buff && length >= prefix + 6 && applyBoilerDate(buff, length, buff[prefix - 1]);
     }
 
     if (adresseMemoire == 0xA07B) {
@@ -796,20 +790,22 @@ bool Connect::onReceive(byte* donnees, size_t length) {
                 return false;
             }
 
+            const uint16_t adresse = requete.adresseMemoire.toUInt16();
+            // Refuser avant toute persistance une réponse dont la longueur ou la date BCD
+            // est incohérente avec la demande, pour préserver l'identité et l'association.
             if (lengthRx < sizeof(header) + 1 || buffRx[2] != header.idAssociation
-                || buffRx[sizeof(header)] != lengthRx - sizeof(header) - 1) return false;
+                || buffRx[sizeof(header)] != lengthRx - sizeof(header) - 1
+                || buffRx[sizeof(header)] != 2 * requete.tailleMemoire.toUInt16()) return false;
+            if (adresse == 0xA02B
+                && (buffRx[sizeof(header)] < 6 || !BoilerIdentity::validDate(buffRx + sizeof(header) + 1))) return false;
             confirmerChaudiere(header.idDestinataire);
 
             setIdAssociation(header.idAssociation);
             setIdMessage(header.idMessage);
             saveConfig();
 
-            debug("[CONNECT] Réception réponse passive lecture adresse 0x%04X", requete.adresseMemoire.toUInt16());
-            // PAC : une réponse dont la taille ne correspond pas à la demande est ignorée (réponse mal
-            // associée), pour ne pas fausser les compteurs du jour.
-            if (getConfig().heatPump()
-                && buffRx[sizeof(header)] != 2 * requete.tailleMemoire.toUInt16()) return false;
-            return handlePassiveReadResponse(requete.adresseMemoire.toUInt16(), buffRx, lengthRx);
+            debug("[CONNECT] Réception réponse passive lecture adresse 0x%04X", adresse);
+            return handlePassiveReadResponse(adresse, buffRx, lengthRx);
         }
         return false;
     }
@@ -905,7 +901,7 @@ void Connect::begin() {
 }
 
 bool Connect::radioReserveePourSatellite() const {
-    return RadioSchedule::physicalWakeReserved(RadioSchedule::clockSeconds())
+    return (timeStatus() != timeNotSet && RadioSchedule::physicalWakeReserved(RadioSchedule::clockSeconds()))
         || _zone1.reserveRadioCommande() || _zone2.reserveRadioCommande()
         || _zone3.reserveRadioCommande();
 }
@@ -919,6 +915,11 @@ void Connect::loop() {
     // échec ou une annulation de configuration.
     const bool pac = getConfig().heatPump();
     const bool blocsPacEtendus = pac && _boilerFirmware.extendedHeatPumpBlocks();
+    if (_initialReadBoiler && _initialReadBoiler != getConfig().boilerId()) {
+        _essaisFirmwareAir = 0;
+        _relanceFirmware = false;
+        _initialReadPending = true;
+    }
     if (_initialReadPending) {
         // Rester en attente jusqu'à la fin : une annulation doit permettre
         // de recommencer avec le réseau et l'association courants.
@@ -926,7 +927,16 @@ void Connect::loop() {
         else startReads(ReadKind::Firmware, ReadKind::Ecs);
         return;
     }
-    if (RadioSchedule::quietWindow(RadioSchedule::clockSeconds())) return;
+    const bool silence = RadioSchedule::quietWindow(RadioSchedule::clockSeconds());
+    const uint32_t delaiHorloge = _echecRepriseHorloge ? intervalleRepriseHorlogeEchecMs : intervalleRepriseHorlogeMs;
+    if (RadioSchedule::clockNeedsSync(millis())
+        && (timeStatus() == timeNotSet || !silence)
+        && millis() - _lastTentativeHorloge >= delaiHorloge) {
+        _lastTentativeHorloge = millis();
+        startReads(ReadKind::Date, ReadKind::Date);
+        return;
+    }
+    if (silence) return;
     // Trois lectures par tranche de 10 minutes : :03, :06 et :08.
     if (_temperatureSchedules[0].due(600, 180)
         || _temperatureSchedules[1].due(600, 360)
@@ -959,9 +969,13 @@ void Connect::loop() {
 }
 
 void Connect::startReads(ReadKind first, ReadKind last) {
-    if (first == ReadKind::Firmware) {
+    _initialCollectionActive = (first == ReadKind::Firmware);
+    if (_initialCollectionActive) {
         _boilerFirmware = BoilerFirmware();
         _legacyEcsFrameBitsKnown = false;
+        _initialReadBoiler = getConfig().boilerId();
+        _relanceFirmware = false;
+        _initialReRunPending = false;
     }
     _lastRead = last;
     _readKind = first;
@@ -978,6 +992,7 @@ void Connect::startReads(ReadKind first, ReadKind last) {
             break;
         case ReadKind::Consumption: info("[CONNECT] Récupération des consommations..."); break;
         case ReadKind::Ecs: info("[CONNECT] Récupération du mode ECS..."); break;
+        case ReadKind::Date: info("[CONNECT] Synchronisation de l'heure %s...", getConfig().nomAppareil()); break;
         case ReadKind::PacEtat:
         case ReadKind::PacZone:
         case ReadKind::PacCompteurs:
@@ -996,6 +1011,7 @@ void Connect::pollReads() {
         || getIdAssociation() != _readAssociation || radio().operationGeneration() != _readGeneration) {
         if (radio().ownsRead(getId())) radio().cancelRead();
         _readKind = ReadKind::None;
+        _initialCollectionActive = false;
         return;
     }
     if (!radio().ownsRead(getId())) {
@@ -1012,6 +1028,7 @@ void Connect::pollReads() {
         }
         if (getConfig().heatPump() && lectureConsommation(_readKind)) {
             _readKind = ReadKind::None;
+            _initialCollectionActive = false;
             return;
         }
         if (_readKind == ReadKind::PacEtat && !_boilerFirmware.extendedHeatPumpBlocks()) {
@@ -1030,15 +1047,18 @@ void Connect::pollReads() {
             case ReadKind::PacZone: address = 0x7AA8; words = 0x1C; break;
             case ReadKind::PacCompteurs: address = 0x7B8C; words = 0x1C; break;
             case ReadKind::PacReglages: address = 0x7BA8; words = 0x14; break;
+            case ReadKind::Date: address = 0xA02B; words = 3; break;
             case ReadKind::None: return;
         }
+        const bool testerAutre = _readKind == ReadKind::Date
+            && (!getConfig().boilerIdKnown() || timeStatus() == timeNotSet) && _readAttempts == 1;
         FrisquetRadio::RadioTrameHeader request;
         request.idExpediteur = getId();
-        request.idDestinataire = getConfig().boilerId();
+        request.idDestinataire = testerAutre ? BoilerIdentity::alternate(_readBoiler) : _readBoiler;
         request.idAssociation = getIdAssociation();
         request.idMessage = incrementIdMessage();
         request.idReception = 1;
-        if (radio().beginRead(getId(), request, address, words, 5)) {
+        if (radio().beginRead(getId(), request, address, words, _readKind == ReadKind::Date ? 2 : 5)) {
             if (_readKind == ReadKind::Information && !_readAttempts) {
                 // Protéger seulement les commandes reçues pendant cette lecture,
                 // sans figer les observations ultérieures si leur envoi échoue.
@@ -1071,12 +1091,18 @@ void Connect::pollReads() {
             case ReadKind::PacZone: success = applyPac(0x7AA8, data, length, 0x1C); break;
             case ReadKind::PacCompteurs: success = applyPac(0x7B8C, data, length, 0x1C); break;
             case ReadKind::PacReglages: success = applyPac(0x7BA8, data, length, 0x14); break;
+            case ReadKind::Date:
+                success = applyBoilerDate(data, length);
+                if (success) confirmerIdentiteChaudiere(data[1]);
+                break;
             case ReadKind::None: return;
         }
     }
-    // Même deuxième tentative externe et nouvel idMessage qu'avant. Les
-    // erreurs de format ne modifient aucun état et suivent aussi ce chemin.
-    if (!success && _readKind != ReadKind::Firmware && _readAttempts < 2) {
+    // Même deuxième tentative externe et nouvel idMessage qu'avant. Pour 0xA02B,
+    // conserver le repli de découverte 0x80 ↔ 0x84 tant que l'appareil ou l'heure manque.
+    const bool reessayerDate = _readKind == ReadKind::Date
+        && (!getConfig().boilerIdKnown() || timeStatus() == timeNotSet);
+    if (!success && _readKind != ReadKind::Firmware && (_readKind != ReadKind::Date || reessayerDate) && _readAttempts < 2) {
         _readDeadline = millis() + (_readKind == ReadKind::Ecs ? 10U : 100U);
         return;
     }
@@ -1084,8 +1110,8 @@ void Connect::pollReads() {
 }
 
 void Connect::completeRead(bool success, int16_t result) {
-    // Seule la collecte de démarrage peut commencer tant que ce drapeau est actif.
-    const bool initial = _initialReadPending;
+    // Distinguer la collecte initiale en cours d'une relance planifiée pendant une lecture périodique.
+    const bool initial = _initialCollectionActive;
     if (initial && _readKind == ReadKind::Firmware && getConfig().heatPump()
         && !_boilerFirmware.extendedHeatPumpBlocks()) _lastRead = ReadKind::PacZone;
     if (success) {
@@ -1106,8 +1132,10 @@ void Connect::completeRead(bool success, int16_t result) {
             case ReadKind::PacZone:
             case ReadKind::PacCompteurs:
             case ReadKind::PacReglages: break;
+            case ReadKind::Date: _echecRepriseHorloge = false; break;
             case ReadKind::None: return;
         }
+        planifierRelanceInitiale();
         // Une commande ECS arrivée pendant la lecture publiera son résultat
         // après envoi ; ne pas intercaler ici le mode antérieur à cette commande.
         // L'année précédente ne modifie aucune valeur MQTT.
@@ -1116,6 +1144,10 @@ void Connect::completeRead(bool success, int16_t result) {
     } else {
         switch (_readKind) {
             case ReadKind::Firmware:
+                if (initial) {
+                    if (result == RADIOLIB_ERR_NONE || result == RADIOLIB_ERR_ADDRESS_NOT_FOUND) _essaisFirmwareAir = 2;
+                    else if (++_essaisFirmwareAir < 2) _relanceFirmware = true;
+                }
                 error("[CONNECT] Version %s indisponible ou invalide (code=%d)%s.",
                       getConfig().nomAppareil(), result,
                       getConfig().heatPump() ? "" : " : puissances divisées par 10");
@@ -1150,6 +1182,10 @@ void Connect::completeRead(bool success, int16_t result) {
                 error("[CONNECT] Échec de la lecture du bloc PAC %u (code=%d).",
                     static_cast<unsigned>(_readKind) - static_cast<unsigned>(ReadKind::PacEtat), result);
                 break;
+            case ReadKind::Date:
+                _echecRepriseHorloge = true;
+                error("[CONNECT] Lecture de l'heure %s indisponible (code=%d).", getConfig().nomAppareil(), result);
+                break;
             case ReadKind::None: return;
         }
     }
@@ -1163,13 +1199,16 @@ void Connect::completeRead(bool success, int16_t result) {
     } else {
         _readKind = ReadKind::None;
         if (initial) {
-            _initialReadPending = false;
+            _initialCollectionActive = false;
+            _initialReadPending = _initialReRunPending;
+            _initialReRunPending = false;
             // Pas de rattrapage immédiat des créneaux traversés au démarrage.
             _temperatureSchedules[0].due(600, 180);
             _temperatureSchedules[1].due(600, 360);
             _temperatureSchedules[2].due(600, 480);
             _consommationSchedule.due(3600, 300);
             _ecsSchedule.due(3600, heureLectureEcs);
+            _lastTentativeHorloge = millis();
             _lastLecturePac = millis();
             _pacCompletSchedule.due(600, 300);
         }
@@ -1180,6 +1219,7 @@ void Connect::completeRead(bool success, int16_t result) {
 void Connect::verifierContexteEcoute() {
     if(_generationEcoute == radio().operationGeneration()) return;
     _generationEcoute = radio().operationGeneration();
+    _lectureStatut.zone = 0;
     _zone1.oublierStatut();
     _zone2.oublierStatut();
     _zone3.oublierStatut();
@@ -1189,11 +1229,31 @@ void Connect::observerSatellite(const byte* donnees, size_t taille) {
     if(taille < sizeof(FrisquetRadio::RadioTrameHeader)) return;
     FrisquetRadio::RadioTrameHeader h;
     memcpy(&h, donnees, sizeof(h));
-    if(h.idDestinataire != getConfig().boilerId() || h.type != FrisquetRadio::INIT
+    if(h.type != FrisquetRadio::INIT) return;
+    verifierContexteEcoute();
+    const auto chaudierePossible = [&](byte id) {
+        return getConfig().boilerIdKnown() ? id == getConfig().boilerId()
+            : (BoilerIdentity::valid(id) && !BoilerIdentity::visioLed(id));
+    };
+    // La réponse chaudière → satellite au bloc A029 (21 mots) transporte la date BCD
+    // (octets 11..16) toutes les 10 minutes : resynchroniser l'horloge sans émettre.
+    if(chaudierePossible(h.idExpediteur)) {
+        if(h.idReception == 0x81 && taille == 49 && donnees[6] == 42
+            && h.idExpediteur == _lectureStatut.chaudiere
+            && h.idDestinataire == _lectureStatut.zone && h.idAssociation == _lectureStatut.association
+            && h.idMessage == _lectureStatut.message && millis() - _lectureStatut.ms <= 500UL) {
+            _lectureStatut.zone = 0;
+            if (setDateRecue(donnees + 11)) {
+                confirmerIdentiteChaudiere(h.idExpediteur);
+                planifierRelanceInitiale();
+            }
+        }
+        return;
+    }
+    if(!chaudierePossible(h.idDestinataire)
         || (h.idExpediteur != ID_ZONE_1 && h.idExpediteur != ID_ZONE_2 && h.idExpediteur != ID_ZONE_3)) return;
     Zone& zone = getZone(h.idExpediteur);
     if(zone.getSource() != Zone::CONNECT) return;
-    verifierContexteEcoute();
     const byte* contenu = donnees + sizeof(h);
     if(h.idReception == 1 && taille == sizeof(h) + sizeof(FrisquetRadio::RadioTrameInit) + 8) {
         FrisquetRadio::RadioTrameInit requete;
@@ -1204,7 +1264,11 @@ void Connect::observerSatellite(const byte* donnees, size_t taille) {
         // accompagnée d’une lecture d’un seul mot (A033 sur un ancien satellite Z1).
         const bool unMot = requete.tailleMemoireLecture.toUInt16() == 1;
         if((blocZones || unMot) && requete.adresseMemoireEcriture.toUInt16() == consigne && requete.tailleMemoireEcriture.toUInt16() == 4
-            && requete.longueurDonneesEcriture == 8) zone.observerStatut(millis(), h.idAssociation);
+            && requete.longueurDonneesEcriture == 8) {
+            const uint32_t receptionMs = millis();
+            zone.observerStatut(receptionMs, h.idAssociation);
+            if(blocZones) _lectureStatut = {receptionMs, h.idDestinataire, h.idExpediteur, h.idAssociation, h.idMessage};
+        }
         return;
     }
     // L’accusé satellite → chaudière arrête les émissions de cette fenêtre,

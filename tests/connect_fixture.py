@@ -17,6 +17,7 @@ def run_connect_fixture(directory, scenario, extra_methods=(), services=False):
         "bool Connect::setVersionFirmware(",
         "bool Connect::applyInformation(",
         "bool Connect::applyBoilerStatus(",
+        "bool Connect::applyBoilerDate(",
         "bool Connect::applyConsumption(",
         "bool Connect::applyEcs(",
         "bool Connect::setConsommationAnnuelle(",
