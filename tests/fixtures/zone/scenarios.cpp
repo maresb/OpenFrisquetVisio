@@ -47,6 +47,7 @@ struct Banc {
         sujetRefuse.clear();
         delaiPublicationMqttMs = 0;
         emissions.clear();
+        emissionsMs.clear();
         reception.clear();
         journal.clear();
         tempsMs = 0;
@@ -1046,6 +1047,7 @@ void avancer(Banc& banc, uint32_t depuisStatut) {
 }
 
 void preparerConnect(Banc& banc) {
+    RadioSchedule::resetClockSync();
     banc.config.useConnect(true);
     banc.config.useSatelliteZ1(true);
     banc.connect.setIdAssociation(0xac);
@@ -1055,7 +1057,8 @@ void preparerConnect(Banc& banc) {
     banc.z1.setTemperatureConsigne(20);
     banc.z1.setProgrammation(programmeReduit(), true);
     banc.origine = tempsMs;
-    setTime(0, 0, 14, 25, 10, 26);
+    const byte dateInitiale[6] = {0x26, 0x10, 0x25, 0x00, 0x00, 0x12};
+    assert(banc.connect.setDateRecue(dateInitiale));
     observer(banc, statut());
 }
 
@@ -1265,7 +1268,7 @@ void verifierRepriseConnect() {
     auto programme = programmeReduit();
     programme.dimanche[0] = 0x55;
     banc.z1.modifierProgrammation(programme);
-    for(uint32_t fin : {135000U, 279000U, 423000U, 567000U, 735000U}) avancer(banc, fin);
+    for(uint32_t fin : {135000U, 280000U, 430000U, 575000U, 745000U}) avancer(banc, fin);
     assert(banc.z1.programmationNonConfirmee() && banc.z1.programmeEditeConnu());
     assert(banc.z1.programmeEdite().dimanche[0] == 0x55 && banc.z1.getProgrammation().dimanche[0] != 0x55);
     assert(std::memcmp(&migree.programmeEdite(), &banc.z1.getProgrammation(), sizeof(Zone::Programmation)) == 0);
@@ -1280,7 +1283,7 @@ void verifierConsigneApresEchecProgramme() {
         semaine.samedi[5] = 0xA7;
         banc.z1.modifierProgrammation(semaine);
         assert(banc.z1.appliquerConsigne(24));
-        for(uint32_t fin : {135000U, 279000U, 423000U, 567000U, 735000U}) avancer(banc, fin);
+        for(uint32_t fin : {135000U, 280000U, 430000U, 575000U, 745000U}) avancer(banc, fin);
         assert(banc.z1.programmationNonConfirmee());
 
         Zone restauree(ID_ZONE_1, banc.mqtt);
@@ -1296,7 +1299,7 @@ void verifierConsigneApresEchecProgramme() {
         assert(zone.getProgrammation().dimanche[0] == 0 && zone.getTemperatureConfort() == 20);
 
         // Le bloc A154 du réessai associe la dernière consigne à toute la semaine saisie.
-        for(uint32_t fin : {879000U, 1023000U, 1167000U, 1335000U, 1479000U}) {
+        for(uint32_t fin : {885000U, 1030000U, 1175000U, 1345000U, 1490000U}) {
             avancer(banc, fin);
             zone.actualiserLivraison();
         }
@@ -1320,28 +1323,28 @@ void verifierPartageRadio() {
     // Un statut Z2 reçu avec cinq secondes de retard ne décale pas la fenêtre commune.
     avancer(banc, 27000);
     observer(banc, statut(ID_ZONE_2));
-    avancer(banc, 109999);
+    avancer(banc, 119349);
     assert(emissions.empty());
-    avancer(banc, 110000);
+    avancer(banc, 119350);
     assert(emissions.size() == 1 && emissions.back()[4] == ID_ZONE_1);
-    avancer(banc, 110407);
+    avancer(banc, 120349);
     assert(emissions.size() == 1);
-    avancer(banc, 110408);
+    avancer(banc, 120350);
     assert(emissions.size() == 2 && emissions.back()[4] == ID_ZONE_1);
-    avancer(banc, 110816);
+    avancer(banc, 121350);
     assert(emissions.size() == 3 && emissions.back()[4] == ID_ZONE_1);
-    avancer(banc, 111224);
+    avancer(banc, 122350);
     assert(emissions.size() == 4 && emissions.back()[4] == ID_ZONE_1);
     const auto& tx = emissions.back();
     Trame accuse = {0x80, ID_ZONE_1, 0x12, tx[3], 0xFE, 0x17};
     accuse.insert(accuse.end(), tx.begin() + 14, tx.end());
     observer(banc, accuse);
-    avancer(banc, 111632);
+    avancer(banc, 123350);
     assert(emissions.size() == 4 && banc.z2.tentative() == 1);
-    avancer(banc, 253999);
+    avancer(banc, 263349);
     assert(emissions.size() == 4);
     banc.radio.suspend(FrisquetRadio::Pause::HttpOta, true);
-    avancer(banc, 254000);
+    avancer(banc, 263350);
     banc.radio.suspend(FrisquetRadio::Pause::HttpOta, false);
     avancer(banc, 274000);
     assert(emissions.size() == 4);
@@ -1357,19 +1360,25 @@ void verifierRattrapageZonesSecondaires() {
     banc.z2.setMode(Zone::HORS_GEL);
     banc.z2.setTemperatureHorsGel(8);
     banc.z2.setProgrammation(programmeReduit(), true);
+    avancer(banc, 23000);
     observer(banc, statut(ID_ZONE_2));
     assert(banc.z2.appliquerPreset("Confort"));
 
-    // Z2 est seule en attente et utilise toute la fenêtre, à partir de 02:04.
-    for(uint32_t delta = 110000; delta < 130000; delta += 408) avancer(banc, delta);
-    avancer(banc, 130000);
-    assert(emissions.size() == 50);
+    // 1re fenêtre : salve courte de 5 trames à 1 000 ms [-1,5 s ; +3,1 s).
+    for(uint32_t delta = 119000; delta <= 129000; delta += 100) avancer(banc, delta);
+    assert(emissions.size() == 5);
     assert(std::all_of(emissions.begin(), emissions.end(),
                        [](const Trame& trame) { return trame[4] == ID_ZONE_2; }));
 
-    // Sans accusé, la fenêtre suivante attend le créneau radio correspondant.
-    for(uint32_t delta : {253999U, 254000U, 255000U, 256000U}) avancer(banc, delta);
-    assert(emissions.size() == 53);
+    // 2e fenêtre élargie à [-4,5 s ; +5,5 s) : 10 trames, puis 3e fenêtre à [-8,5 s ; +11,5 s) : 20 trames.
+    avancer(banc, 260349);
+    assert(emissions.size() == 5);
+    for(uint32_t delta = 260350; delta <= 276000; delta += 100) avancer(banc, delta);
+    assert(emissions.size() == 15);
+    avancer(banc, 400349);
+    assert(emissions.size() == 15);
+    for(uint32_t delta = 400350; delta <= 426000; delta += 100) avancer(banc, delta);
+    assert(emissions.size() == 35);
 }
 
 void verifierCinqFenetres() {
@@ -1379,19 +1388,22 @@ void verifierCinqFenetres() {
     preparerConnect(banc);
     assert(banc.z1.appliquerConsigne(21));
     avancer(banc, 4000);
-    observer(banc, statut()); // Répétition après une absence de réponse.
+    observer(banc, statut()); // Répétition dans le même cycle : ignorée.
     avancer(banc, 50000);
-    observer(banc, statut()); // Statut hors cycle.
-    for(uint32_t debut : {110000U, 254000U, 398000U, 542000U, 710000U}) {
+    observer(banc, statut()); // Statut hors phase [8 s, 17 s] : rejeté.
+    const uint32_t debuts[] = {119350U, 260350U, 400350U, 544350U, 712350U};
+    const unsigned attendus[] = {5U, 10U, 20U, 20U, 20U};
+    for(unsigned f = 0; f < 5; ++f) {
+        const uint32_t debut = debuts[f];
         const size_t avant = emissions.size();
         avancer(banc, debut - 1);
         assert(emissions.size() == avant);
-        for(uint32_t delta : {0U, 100U, 407U, 408U, 816U, 1224U, 1632U})
-            avancer(banc, debut + delta);
-        assert(emissions.size() == avant + 5 && banc.z1.enAttente());
-        avancer(banc, debut + 25000);
+        for(uint32_t t = debut; t <= debut + 26000; t += 100) avancer(banc, t);
+        assert(emissions.size() == avant + attendus[f]);
+        if (f < 4) assert(banc.z1.enAttente());
     }
-    assert(emissions.size() == 25 && banc.z1.nonConfirmee());
+    // 5 + 10 + 20 + 20 + 20 = 75 trames au lieu de 230 sur un échec complet de 5 fenêtres.
+    assert(emissions.size() == 75 && banc.z1.nonConfirmee());
     assert(banc.z1.reessayer() && banc.z1.enAttente());
 }
 
@@ -1401,10 +1413,10 @@ void verifierCycleSansNouveauStatut() {
     avancer(banc, 565000);
     assert(banc.z1.appliquerConsigne(21));
     auto suivi = lireJson(banc.z1.suiviJson());
-    assert(suivi["tentative"] == 1 && suivi["restant_ms"] == 170000);
-    avancer(banc, 709999);
+    assert(suivi["tentative"] == 1 && suivi["restant_ms"] == 163950);
+    avancer(banc, 719349);
     assert(emissions.empty());
-    avancer(banc, 710000);
+    avancer(banc, 719350);
     assert(emissions.size() == 1);
 }
 
@@ -1419,9 +1431,8 @@ void verifierChangementCycleToutesZones() {
                 banc.config.useZone3(true);
                 Zone& zone = numero == 1 ? banc.z1 : numero == 2 ? banc.z2 : banc.z3;
                 const byte id = ID_ZONE_1 + numero - 1;
-                const uint32_t phases[] = {0, 22000, 58000};
+                const uint32_t phases[] = {0, 23000, 60000};
                 const uint32_t decalage = phases[numero - 1];
-                const uint32_t premierDepart = 110000;
                 if(numero != 1) {
                     initialiser(zone, Zone::CONNECT);
                     zone.setMode(Zone::CONFORT);
@@ -1431,8 +1442,8 @@ void verifierChangementCycleToutesZones() {
                 }
                 if(quatreFenetres) {
                     assert(zone.appliquerConsigne(21));
-                    for(uint32_t debut = premierDepart; debut < 600000; debut += 144000) {
-                        for(uint32_t delta : {0U, 1000U, 2000U, 25000U}) avancer(banc, debut + delta);
+                    for(uint32_t debut : {119350U, 260350U, 400350U, 544350U}) {
+                        for(uint32_t delta : {0U, 1000U, 2000U, 26000U}) avancer(banc, debut + delta);
                     }
                     assert(emissions.size() == 12 && zone.tentative() == 5);
                 } else {
@@ -1440,11 +1451,14 @@ void verifierChangementCycleToutesZones() {
                     assert(zone.appliquerConsigne(21) && zone.tentative() == 1);
                 }
                 const size_t avant = emissions.size();
-                avancer(banc, 600000 + decalage);
-                observer(banc, statut(id));
+                avancer(banc, 600000);
+                observer(banc, statut(ID_ZONE_1));
+                if (decalage) {
+                    avancer(banc, 600000 + decalage);
+                    observer(banc, statut(id));
+                }
                 assert(zone.tentative() == (quatreFenetres ? 5 : 1));
-                // Le statut en début de cycle ne modifie pas le prochain créneau.
-                const uint32_t prochainDepart = 600000 + premierDepart;
+                const uint32_t prochainDepart = quatreFenetres ? 712350U : 719350U;
                 avancer(banc, prochainDepart - 1);
                 assert(emissions.size() == avant);
                 for(uint32_t delta : {0U, 1000U, 2000U}) {
@@ -1452,10 +1466,10 @@ void verifierChangementCycleToutesZones() {
                     assert(emissions.size() == avant + delta / 1000 + 1);
                     assert(emissions.back()[4] == id);
                 }
-                avancer(banc, prochainDepart + 25000);
+                avancer(banc, prochainDepart + 26000);
                 if(quatreFenetres) assert(zone.nonConfirmee());
                 else assert(zone.enAttente() && zone.tentative() == 2);
-                avancer(banc, prochainDepart + 26000);
+                avancer(banc, prochainDepart + 27000);
                 assert(emissions.size() == avant + 3);
             }
         }
@@ -1475,40 +1489,63 @@ void verifierOrdreCommandes() {
         zone->setMode(Zone::CONFORT);
         zone->setProgrammation(programmeReduit(), true);
     }
-    avancer(banc, 22000);
+    avancer(banc, 23000);
     observer(banc, statut(ID_ZONE_2));
-    avancer(banc, 58000);
+    avancer(banc, 60000);
     observer(banc, statut(ID_ZONE_3));
     // Trois demandes à la même milliseconde, en ordre différent des numéros de zone.
+    // Un délai MQTT de 150 ms lors du report de Z1/Z3 ne doit jamais réduire l'espacement < 1 000 ms.
     assert(banc.z2.appliquerConsigne(22) && banc.z1.appliquerConsigne(21) && banc.z3.appliquerConsigne(23));
-    avancer(banc, 109999);
+    avancer(banc, 119349);
     assert(emissions.empty());
-    for(uint32_t delta = 110000; delta < 130000; delta += 408) avancer(banc, delta);
-    avancer(banc, 130000);
-    assert(emissions.size() == 50);
+    delaiPublicationMqttMs = 150;
+    avancer(banc, 119350);
+    delaiPublicationMqttMs = 0;
+    assert(emissions.size() == 1 && emissionsMs[0] == banc.origine + 119500U);
+    for(uint32_t delta = (emissionsMs[0] - banc.origine) + 50U; delta <= 129000U; delta += 50U) {
+        avancer(banc, delta);
+    }
+    assert(emissions.size() >= 4 && emissions.size() <= 5);
+    for(size_t k = 1; k < emissionsMs.size(); ++k) {
+        assert(emissionsMs[k] - emissionsMs[k - 1] >= 1000U);
+    }
     for(const auto& trame : emissions) assert(trame[4] == ID_ZONE_2);
     assert(banc.z1.tentative() == 1 && banc.z3.tentative() == 1);
 
-    // Sans réponse de Z2, les demandes suivantes ont tout de même leur tour.
-    avancer(banc, 254000);
-    assert(emissions.size() == 51 && emissions.back()[4] == ID_ZONE_1);
+    // Sans réponse de Z2 (tentative 2 élargie dès 260 350 ms), Z1 garde la priorité FIFO.
+    const size_t apresZ2 = emissions.size();
+    avancer(banc, 260350);
+    assert(emissions.size() == apresZ2 && banc.z2.tentative() == 2);
+    avancer(banc, 263350);
+    assert(emissions.size() == apresZ2 + 1 && emissions.back()[4] == ID_ZONE_1);
     const Zone::BlocZone bloc = banc.z1.blocDemande();
     assert(banc.z1.reconnaitreReglages(reinterpret_cast<const byte*>(&bloc), sizeof(bloc)));
     // Une demande qui arrive après l'accusé respecte aussi la réservation du réveil.
     assert(banc.z1.appliquerConsigne(24));
-    avancer(banc, 255000);
-    assert(emissions.size() == 51);
-    avancer(banc, 398000);
-    assert(emissions.size() == 52 && emissions.back()[4] == ID_ZONE_3);
-    avancer(banc, 542000);
-    assert(emissions.size() == 53 && emissions.back()[4] == ID_ZONE_2);
+    avancer(banc, 264350);
+    assert(emissions.size() == apresZ2 + 1);
+    avancer(banc, 404350);
+    assert(emissions.size() == apresZ2 + 1);
+    avancer(banc, 407350);
+    assert(emissions.size() == apresZ2 + 2 && emissions.back()[4] == ID_ZONE_3);
+    for(uint32_t t = 408350; t <= 416000; t += 1000) avancer(banc, t);
+    avancer(banc, 548350);
+    assert(emissions.back()[4] == ID_ZONE_2);
 }
 
 void verifierAccuseIntermediaire() {
     Banc banc;
     preparerConnect(banc);
     assert(banc.z1.appliquerConsigne(21));
-    avancer(banc, 110000);
+    // Garde de politesse radio : 120 ms de silence après une réception valide.
+    avancer(banc, 119310);
+    reception = {0x80, 0x25, 0x11, 0x01, 0x01, 0x03, 0xA0, 0x29, 0x00, 0x01};
+    byte tamponRx[32] = {};
+    assert(banc.radio.readData(tamponRx, sizeof(tamponRx)) == RADIOLIB_ERR_NONE);
+    avancer(banc, 119350); // +40 ms < 120 ms : émission différée.
+    assert(emissions.empty());
+    avancer(banc, 119430); // +120 ms : premier essai émis.
+    assert(emissions.size() == 1);
     auto& tx = emissions.at(0);
     Trame accuse = {0x80, 8, 0x12, tx[3], 0xFE, 0x17};
     accuse.insert(accuse.end(), tx.begin() + 14, tx.end());
@@ -1521,51 +1558,53 @@ void verifierAccuseIntermediaire() {
     incorrect = accuse;
     ++incorrect[2];
     observer(banc, incorrect);
-    for(uint32_t delta : {111000U, 112000U, 113000U}) avancer(banc, delta);
+    for(uint32_t delta : {120430U, 121430U, 122430U}) avancer(banc, delta);
     assert(emissions.size() == 4);
     // Même l'accusé du premier envoi est reconnu après plusieurs tours.
     observer(banc, accuse);
-    avancer(banc, 114000);
+    avancer(banc, 123430);
     assert(emissions.size() == 4 && banc.z1.enAttente() && banc.z1.getTemperatureConfort() == 20);
-    avancer(banc, 135000);
-    avancer(banc, 264000);
+    avancer(banc, 130000);
+    avancer(banc, 260350);
     observer(banc, accuse); // Ancien message, ne coupe pas la nouvelle fenêtre.
-    avancer(banc, 265000);
+    avancer(banc, 261350);
     assert(emissions.size() == 6);
     accuse[0] = 0x7e;
     accuse[1] = 0x80;
     accuse[2] = 0xac;
     accuse[4] = 0x88;
     assert(banc.connect.onReceive(accuse.data(), accuse.size()) && !banc.z1.enAttente());
-    avancer(banc, 266000);
+    avancer(banc, 262350);
     assert(emissions.size() == 6 && banc.z1.getTemperatureConfort() == 21);
     // Même sans statut préalable (_statutConnu == false), un accusé 0xFE valide coupe la salve,
     // la réponse A029 resynchronise l'horloge passivement, et la confirmation journalise la mesure.
     {
         Banc sansStatut;
         preparerConnect(sansStatut);
+        RadioSchedule::clearZ1PeriodicStatus();
         sansStatut.z1.oublierStatut();
         assert(!sansStatut.z1.statutConnu());
         assert(sansStatut.z1.appliquerConsigne(21));
-        avancer(sansStatut, 124000);
+        avancer(sansStatut, 121000);
         assert(emissions.size() == 1);
         const auto& premier = emissions.back();
         Trame ackSat = {0x80, ID_ZONE_1, 0x34, premier[3], 0xFE, 0x17};
         ackSat.insert(ackSat.end(), premier.begin() + 14, premier.end());
         observer(sansStatut, ackSat);
-        avancer(sansStatut, 125000);
+        avancer(sansStatut, 122000);
         assert(emissions.size() == 1); // Salve stoppée dès 0xFE.
         Trame ackFinal = {0x7e, 0x80, 0xac, premier[3], 0x88, 0x17};
         ackFinal.insert(ackFinal.end(), premier.begin() + 14, premier.end());
         journal.clear();
-        avancer(sansStatut, 124855);
-        // Un délai MQTT de 150 ms pendant confirmerCommande() ne doit pas gonfler delai_ack_ms (855 ms, pas 1005 ms).
+        avancer(sansStatut, 122855);
+        // Un délai MQTT de 150 ms pendant confirmerCommande() ne doit pas gonfler delai_ack_ms (1855 ms, pas 2005 ms).
         delaiPublicationMqttMs = 150;
         assert(sansStatut.connect.onReceive(ackFinal.data(), ackFinal.size()));
+        delaiPublicationMqttMs = 0;
         bool mesureTrouvee = false;
         for (const auto& ligne : journal) {
             if (ligne.find("Zone 1 mesure confirmation : fenetre=1/5 essai=1") != std::string::npos
-                && ligne.find("delai_ack_ms=855 sat=0x08/0x34") != std::string::npos) {
+                && ligne.find("delai_ack_ms=1855 sat=0x08/0x34") != std::string::npos) {
                 mesureTrouvee = true;
             }
         }
@@ -1574,13 +1613,14 @@ void verifierAccuseIntermediaire() {
         // Si la trace d'émission a été évincée (ex. accusé tardif d'une ancienne fenêtre), ne jamais annoncer delai_ack_ms=0.
         Banc evince;
         preparerConnect(evince);
+        RadioSchedule::clearZ1PeriodicStatus();
+        evince.z1.oublierStatut();
         assert(evince.z1.appliquerConsigne(22));
-        avancer(evince, 110000);
+        avancer(evince, 121000);
         const auto ancien = emissions.back();
         for (uint32_t f = 0; f < 3; ++f) {
             const uint32_t base = 110000U + f * 144000U;
-            for (uint32_t t = base; t < base + 20000U; t += 408U) avancer(evince, t);
-            avancer(evince, base + 25000U);
+            for (uint32_t t = base; t < base + 30000U; t += 450U) avancer(evince, t);
         }
         Trame ackAncien = {0x7e, 0x80, 0xac, ancien[3], 0x88, 0x17};
         ackAncien.insert(ackAncien.end(), ancien.begin() + 14, ancien.end());
@@ -1625,6 +1665,7 @@ void verifierAccuseIntermediaire() {
 void verifierSynchronisation() {
     Banc banc;
     preparerConnect(banc);
+    RadioSchedule::clearZ1PeriodicStatus();
     banc.config.useZone3(true);
     initialiser(banc.z3, Zone::CONNECT);
     banc.z3.setMode(Zone::CONFORT);
@@ -1636,13 +1677,188 @@ void verifierSynchronisation() {
     assert(emissions.empty() && lireJson(banc.z3.suiviJson())["synchronisation"] == true);
     avancer(banc, 610000);
     assert(banc.z3.nonConfirmee() && banc.z3.reessayer());
-    setTime(0, 2, 23, 25, 10, 26);
+    const byte bcdTardif[6] = {0x26, 0x10, 0x25, 0x00, 0x02, 0x23};
+    tempsMs = banc.origine + 610000;
+    assert(banc.connect.setDateRecue(bcdTardif));
     avancer(banc, 610000);
+    assert(emissions.empty());
+    avancer(banc, 610000 + 131999);
+    assert(emissions.empty());
+    avancer(banc, 610000 + 132000);
     assert(emissions.size() == 1 && emissions.back()[4] == ID_ZONE_3);
-    avancer(banc, 611000); // À 02:24, la fenêtre est fermée.
-    assert(emissions.size() == 1);
-    avancer(banc, 735000); // Nouvelle fenêtre à 04:28.
-    assert(emissions.size() == 2 && emissions.back()[4] == ID_ZONE_3);
+
+    // Changement d'heure d'automne (-3 600 s, 03:00 → 02:00) : replanifier la fenêtre
+    // en attente sans la bloquer pendant 62 minutes ni consommer une tentative.
+    {
+        Banc automne;
+        preparerConnect(automne);
+        RadioSchedule::clearZ1PeriodicStatus();
+        automne.z1.oublierStatut();
+        automne.origine = tempsMs = 100000;
+        const byte avant03h[6] = {0x26, 0x10, 0x25, 0x02, 0x59, 0x58};
+        assert(automne.connect.setDateRecue(avant03h));
+        assert(automne.z1.appliquerConsigne(22));
+        const uint32_t restantAvant = lireJson(automne.z1.suiviJson())["restant_ms"];
+        assert(restantAvant >= 142000U && restantAvant <= 143000U);
+        avancer(automne, 13000); // 03:00:11 avant le recul d'une heure.
+        Trame req = statut(ID_ZONE_1);
+        observer(automne, req);
+        Trame rep(49, 0);
+        rep[0] = ID_ZONE_1; rep[1] = 0x80; rep[2] = req[2]; rep[3] = req[3]; rep[4] = 0x81; rep[5] = 0x17; rep[6] = 42;
+        const byte apresRecul[6] = {0x26, 0x10, 0x25, 0x02, 0x00, 0x12};
+        std::memcpy(rep.data() + 11, apresRecul, 6);
+        avancer(automne, 13060);
+        observer(automne, rep);
+        const uint32_t restantApres = lireJson(automne.z1.suiviJson())["restant_ms"];
+        assert(restantApres >= 127000U && restantApres <= 131000U && automne.z1.tentative() == 1);
+        for (uint32_t t = 131000; t <= 136000; t += 100) avancer(automne, t);
+        assert(!emissions.empty() && emissions.back()[4] == ID_ZONE_1 && automne.z1.tentative() == 1);
+
+        // Un accusé 0xFE retardé d'un réveil antérieur replanifié (même tentative == 1, mais autre _idReveil)
+        // ne doit jamais interrompre la salve de la nouvelle fenêtre.
+        Banc ackAncienReveil;
+        preparerConnect(ackAncienReveil);
+        RadioSchedule::clearZ1PeriodicStatus();
+        ackAncienReveil.z1.oublierStatut();
+        ackAncienReveil.origine = tempsMs = 300000;
+        const byte avantSaut[6] = {0x26, 0x10, 0x25, 0x03, 0x02, 0x11};
+        assert(ackAncienReveil.connect.setDateRecue(avantSaut));
+        assert(ackAncienReveil.z1.appliquerConsigne(22));
+        avancer(ackAncienReveil, 100); // 1re trame émise dans l'ancien réveil (tentative == 1).
+        assert(emissions.size() == 1 && ackAncienReveil.z1.tentative() == 1);
+        const auto trameAncienReveil = emissions.back();
+        // Recul d'une heure à 02:02:10 : nouveau _idReveil, toujours tentative == 1.
+        const byte apresSaut[6] = {0x26, 0x10, 0x25, 0x02, 0x02, 0x10};
+        tempsMs = ackAncienReveil.origine + 500;
+        assert(ackAncienReveil.connect.setDateRecue(apresSaut));
+        ackAncienReveil.z1.actualiserLivraison();
+        assert(ackAncienReveil.z1.tentative() == 1);
+        avancer(ackAncienReveil, 1500); // 1re trame de la nouvelle fenêtre.
+        assert(emissions.size() == 2);
+        Trame ackRetarde = {0x80, ID_ZONE_1, 0x34, trameAncienReveil[3], 0xFE, 0x17};
+        ackRetarde.insert(ackRetarde.end(), trameAncienReveil.begin() + 14, trameAncienReveil.end());
+        observer(ackAncienReveil, ackRetarde); // Doit être ignoré (ancien _idReveil).
+        for (uint32_t t = 2500; t <= 6000; t += 500) avancer(ackAncienReveil, t);
+        assert(emissions.size() == 6); // La nouvelle fenêtre émet bien ses 5 trames complètes (1 + 5 = 6).
+    }
+
+    // Le recalage fin sur Z1 reste exact même quand la réponse A029 reçue 60 ms plus tard
+    // décale l'horloge locale de plus de 500 ms par arrondi BCD à la seconde entière.
+    {
+        Banc resync;
+        preparerConnect(resync);
+        RadioSchedule::clearZ1PeriodicStatus();
+        resync.z1.oublierStatut();
+        resync.origine = tempsMs = 200000;
+        const byte rapide[6] = {0x26, 0x10, 0x25, 0x00, 0x00, 0x12};
+        assert(resync.connect.setDateRecue(rapide));
+        avancer(resync, 400); // Horloge locale à 00:00:12,400 (+750 ms sur la phase nominale 11,650 s).
+        Trame req = statut(ID_ZONE_1);
+        observer(resync, req);
+        Trame rep(49, 0);
+        rep[0] = ID_ZONE_1; rep[1] = 0x80; rep[2] = req[2]; rep[3] = req[3]; rep[4] = 0x81; rep[5] = 0x17; rep[6] = 42;
+        const byte bcd11[6] = {0x26, 0x10, 0x25, 0x00, 0x00, 0x11}; // Pas de -1 460 ms (arrondi BCD).
+        std::memcpy(rep.data() + 11, bcd11, 6);
+        avancer(resync, 460);
+        observer(resync, rep);
+        assert(resync.z1.appliquerConsigne(21));
+        avancer(resync, 400 + 119349);
+        assert(emissions.empty());
+        avancer(resync, 400 + 119350);
+        assert(emissions.size() == 1);
+    }
+
+    // Une réponse A029 peut régler l'heure avant l'association du Connect (ou sans aucun appel
+    // intermédiaire pendant 49,7 jours). Sans nouvelle date, les références doivent expirer même
+    // si l'association ou la reprise a lieu une minute après un tour complet de millis().
+    for (bool avecBoucle : {true, false}) {
+        Banc attente;
+        RadioSchedule::resetClockSync();
+        attente.config.useConnect(true);
+        attente.config.boilerId(0x80);
+        attente.connect.setIdAssociation(0xff);
+        initialiser(attente.z1, Zone::CONNECT);
+        tempsMs = 10000;
+        const Trame req = statut(ID_ZONE_1);
+        observer(attente, req);
+        Trame rep(49, 0);
+        rep[0] = ID_ZONE_1; rep[1] = 0x80; rep[2] = req[2]; rep[3] = req[3];
+        rep[4] = 0x81; rep[5] = 0x17; rep[6] = 42;
+        const byte date[6] = {0x26, 0x10, 0x25, 0, 0, 0x10};
+        std::memcpy(rep.data() + 11, date, 6);
+        tempsMs += 60;
+        observer(attente, rep);
+        assert(timeStatus() != timeNotSet);
+        const uint32_t debut = tempsMs;
+        const time_t epoch = ::now();
+        const uint64_t fin = (1ULL << 32) + 60000ULL;
+        if (avecBoucle) {
+            for (uint64_t t = 0; t < fin; t += 60000ULL) {
+                tempsMs = debut + static_cast<uint32_t>(t);
+                heureChaudiere = epoch + t / 1000;
+                attente.connect.loop();
+                attente.connect.envoiZones();
+            }
+        }
+        assert(emissions.empty());
+        tempsMs = debut + static_cast<uint32_t>(fin);
+        heureChaudiere = epoch + fin / 1000;
+        attente.connect.setIdAssociation(0xac);
+        attente.radio.setNetworkID(NetworkID{0x01, 0x02, 0x03, 0x04});
+        attente.connect.envoiZones();
+        assert(RadioSchedule::clockNeedsSync(tempsMs));
+        assert(!RadioSchedule::hasFineWakeReference(tempsMs));
+    }
+
+    // Après expiration de la référence fine Z1 (> 25 min), un bouclage complet de millis()
+    // (~49,7 jours, 2^32 ms) sans nouveau statut Z1 mais avec resynchronisations régulières
+    // de l'horloge chaudière ne doit jamais réactiver l'ancien décalage de +2 s.
+    {
+        Banc rollover;
+        preparerConnect(rollover);
+        RadioSchedule::resetClockSync();
+        rollover.z1.oublierStatut();
+        rollover.origine = tempsMs = 500000;
+        const byte initDate[6] = {0x26, 0x10, 0x25, 0x00, 0x00, 0x13};
+        assert(rollover.connect.setDateRecue(initDate));
+        const uint32_t epoch0 = ::now();
+        avancer(rollover, 650); // Statut Z1 à 00:00:13,650 (+2 000 ms par rapport à 11,650 s).
+        Trame req = statut(ID_ZONE_1);
+        observer(rollover, req);
+        // Parcourir 2^32 ms (~49,7 jours) par pas de 35 min avec resynchronisation régulière, sans Z1.
+        uint64_t totalMs = 650;
+        while (totalMs < (1ULL << 32)) {
+            const uint64_t step = std::min<uint64_t>(35ULL * 60ULL * 1000ULL, (1ULL << 32) - totalMs);
+            totalMs += step;
+            tempsMs = rollover.origine + static_cast<uint32_t>(totalMs);
+            const uint32_t ep = epoch0 + static_cast<uint32_t>(totalMs / 1000ULL);
+            heureChaudiere = ep;
+            int32_t drift = 0; uint32_t elapsed = 0;
+            RadioSchedule::recordClockSync(ep, tempsMs, drift, elapsed);
+        }
+        // Caler exactement à phase :x0:00,000 avec tempsMs revenu dans [z.atMs, z.atMs + 10 min].
+        const uint32_t epNow = epoch0 + static_cast<uint32_t>(totalMs / 1000ULL);
+        const uint32_t alignSec = (600U - (epNow % 600U)) % 600U;
+        totalMs += static_cast<uint64_t>(alignSec) * 1000ULL;
+        tempsMs = rollover.origine + static_cast<uint32_t>(totalMs);
+        const uint32_t epAligned = epoch0 + static_cast<uint32_t>(totalMs / 1000ULL);
+        heureChaudiere = epAligned;
+        int32_t drift = 0; uint32_t elapsed = 0;
+        RadioSchedule::recordClockSync(epAligned, tempsMs, drift, elapsed);
+        assert(uint32_t(tempsMs - (rollover.origine + 650U)) <= RadioSchedule::z1FineValidityMs);
+        assert(rollover.z1.appliquerConsigne(22));
+        // Ouverture nominale sans décalage (+0 ms) : 02:12,500 − 1,500 s = 131 000 ms (et non 133 000 ms).
+        emissions.clear();
+        const uint32_t tAlign = tempsMs;
+        tempsMs = tAlign + 130999;
+        heureChaudiere = epAligned + 130;
+        rollover.connect.envoiZones();
+        assert(emissions.empty());
+        tempsMs = tAlign + 131000;
+        heureChaudiere = epAligned + 131;
+        rollover.connect.envoiZones();
+        assert(emissions.size() == 1 && emissions.back()[4] == ID_ZONE_1);
+    }
 }
 
 void verifierTemperatureFumeesNonRenseignee() {
